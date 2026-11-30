@@ -1,0 +1,133 @@
+package dev.androidkin
+
+import android.content.Intent
+import android.os.SystemClock
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.*
+import dev.androidkin.queue.Stage
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class JourneyTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val device = UiDevice.getInstance(instrumentation)
+
+    private fun tap(text: String) {
+        val node = device.wait(Until.findObject(By.text(text)), 15000)
+        assertNotNull("Missing button or label: $text", node)
+        node.click()
+    }
+
+    @Test
+    fun browseChooseFolderAndDownloadAlternateHost() {
+        val app = instrumentation.targetContext.applicationContext as JourneyApp
+        val name = "KinTest" + System.currentTimeMillis()
+        device.executeShellCommand("pm grant dev.androidkin android.permission.POST_NOTIFICATIONS")
+        app.startActivity(
+            Intent(app, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        tap("AndroidKin transfer sample")
+        tap("Download")
+        val create =
+            device.wait(Until.findObject(By.descContains("New folder")), 5000)
+                ?: device.findObject(
+                    By.res("com.google.android.documentsui", "option_menu_create_dir")
+                )
+        assertNotNull("System folder picker must offer New folder", create)
+        create.click()
+        val field = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 5000)
+        field.text = name
+        val ok = device.findObject(By.res("android", "button1"))
+        ok.click()
+        assertTrue(device.wait(Until.gone(By.clazz("android.widget.EditText")), 5000))
+        assertTrue(device.wait(Until.hasObject(By.text(name)), 5000))
+        device.waitForIdle()
+        val use =
+            device.wait(
+                Until.findObject(By.text(java.util.regex.Pattern.compile("use this folder", 2))),
+                10000,
+            )
+        assertNotNull("Folder selection", use)
+        use.click()
+        val allow = device.findObject(UiSelector().textMatches("(?i)allow"))
+        if (allow.waitForExists(4000)) allow.click()
+        tap("Choose host")
+        tap("codeload.github.com")
+        assertTrue(
+            "Native downloader received the WebView handoff",
+            app.transferStarted.await(25, java.util.concurrent.TimeUnit.SECONDS),
+        )
+        try {
+            device.pressHome()
+            device.sleep()
+        } finally {
+            app.allowTransfer.countDown()
+        }
+        val deadline = SystemClock.elapsedRealtime() + 60000
+        var stage = ""
+        var message = ""
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val row = app.jobs.list().firstOrNull()
+            stage = row?.stage.orEmpty()
+            message = row?.message.orEmpty()
+            if (stage == Stage.READY || stage == Stage.ERROR || stage == Stage.COLLISION) break
+            SystemClock.sleep(300)
+        }
+        device.wakeUp()
+        device.executeShellCommand("wm dismiss-keyguard")
+        assertEquals("Queue: $message", Stage.READY, stage)
+        val f = app.jobs.folder("psp")!!
+        val root =
+            androidx.documentfile.provider.DocumentFile.fromTreeUri(
+                app,
+                android.net.Uri.parse(f.uri),
+            )!!
+        val readme = root.findFile("Hello-World-master")?.findFile("README")
+        assertNotNull("Extracted README", readme)
+        assertEquals(
+            "Hello World!",
+            app.contentResolver.openInputStream(readme!!.uri)!!.bufferedReader().use {
+                it.readText().trim()
+            },
+        )
+        verifyInterruptedPublish(app, root, f.uri)
+    }
+
+    private fun verifyInterruptedPublish(
+        app: KinApp,
+        root: androidx.documentfile.provider.DocumentFile,
+        tree: String,
+    ) {
+        val work = java.io.File(app.cacheDir, "publish-check").apply { mkdirs() }
+        val source = java.io.File(work, "track").apply { writeText("track") }
+        val publisher = dev.androidkin.storage.Publisher(app, work)
+        val entries = listOf(source to "disc/a.bin", source to "disc/b.bin")
+        val error =
+            runCatching {
+                    publisher.publish(tree, entries, "") {
+                        if (root.findFile("disc")?.findFile("a.bin")?.length() == 5L)
+                            throw java.io.IOException("Simulated interrupted write")
+                    }
+                }
+                .exceptionOrNull()
+        assertTrue(error is java.io.IOException)
+        val folder = root.findFile("disc")!!
+        val userFile = folder.createFile("text/plain", "notes.txt")!!
+        app.contentResolver.openOutputStream(userFile.uri)!!.use { it.write("keep".toByteArray()) }
+        publisher.rollback()
+        assertNull(folder.findFile("a.bin"))
+        assertTrue(userFile.exists())
+        assertThrows(dev.androidkin.storage.NameConflict::class.java) {
+            publisher.publish(tree, listOf(source to "disc/notes.txt"), "") {}
+        }
+        assertEquals(
+            "keep",
+            app.contentResolver.openInputStream(userFile.uri)!!.bufferedReader().use {
+                it.readText()
+            },
+        )
+    }
+}

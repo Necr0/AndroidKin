@@ -1,0 +1,195 @@
+package dev.androidkin.catalog
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import org.jsoup.Jsoup
+
+data class Console(val slug: String, val name: String)
+
+data class Game(
+    val title: String,
+    val url: String,
+    val cover: String?,
+    val consoles: List<Console>,
+)
+
+data class CatalogPage(val games: List<Game>, val consoles: List<Console>, val hasNext: Boolean)
+
+data class Mirror(val url: String) {
+    val host
+        get() = url.toHttpUrl().host.removePrefix("www.")
+
+    val viking
+        get() = host in setOf("vikingfile.com", "vik1ngfile.site")
+}
+
+data class Part(val label: String, val mirrors: List<Mirror>)
+
+data class Release(val label: String, val parts: List<Part>) {
+    fun encode(): String =
+        JSONArray(
+                parts.map { p ->
+                    JSONObject()
+                        .put("label", p.label)
+                        .put("urls", JSONArray(p.mirrors.map { it.url }))
+                }
+            )
+            .toString()
+
+    companion object {
+        fun decode(label: String, json: String) =
+            Release(
+                label,
+                JSONArray(json).objects().map { obj ->
+                    val urls = obj.getJSONArray("urls")
+                    Part(
+                        obj.getString("label"),
+                        (0 until urls.length()).map { Mirror(urls.getString(it)) },
+                    )
+                },
+            )
+    }
+}
+
+data class GameDetails(val game: Game, val description: String, val releases: List<Release>)
+
+internal fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
+
+private fun JSONObject.string(key: String) = if (isNull(key)) "" else optString(key).trim()
+
+class AxeKinCatalog(
+    private val http: OkHttpClient,
+    val base: String = "https://upload.axekin.com",
+) {
+    fun listingUrl(query: String, console: String?, page: Int) =
+        base
+            .toHttpUrl()
+            .newBuilder()
+            .addPathSegment("games")
+            .addQueryParameter("page", page.toString())
+            .apply {
+                if (query.isNotBlank()) addQueryParameter("search", query.trim())
+                if (console != null) addQueryParameter("platform", console)
+            }
+            .build()
+            .toString()
+
+    suspend fun load(url: String): String =
+        withContext(Dispatchers.IO) {
+            http
+                .newCall(Request.Builder().url(url).header("Accept", "text/html").build())
+                .execute()
+                .use {
+                    check(it.isSuccessful) { "AxeKin returned HTTP ${it.code}." }
+                    it.body?.string() ?: error("AxeKin returned an empty page.")
+                }
+        }
+
+    companion object {
+        private fun props(html: String): JSONObject {
+            val payload = Jsoup.parse(html).selectFirst("script[data-page=app]")?.data()
+            require(!payload.isNullOrBlank()) { "AxeKin’s catalog data could not be read." }
+            return JSONObject(payload).getJSONObject("props")
+        }
+
+        private fun consoles(array: JSONArray) =
+            array.objects().map { Console(it.getString("slug"), it.getString("name")) }
+
+        private fun game(obj: JSONObject, base: String, assets: String): Game {
+            val id = obj.string("titleId").ifBlank { obj.getString("slug") }
+            val url =
+                base
+                    .toHttpUrl()
+                    .newBuilder()
+                    .encodedPath("/games/")
+                    .query(null)
+                    .addPathSegment(id)
+                    .build()
+                    .toString()
+            val cover =
+                obj.string("coverImage").takeIf(String::isNotBlank)?.let {
+                    assets.toHttpUrl().resolve(it)?.toString()
+                }
+            return Game(obj.getString("title"), url, cover, consoles(obj.getJSONArray("platforms")))
+        }
+
+        fun parsePage(html: String, url: String): CatalogPage {
+            val p = props(html)
+            val listing = p.getJSONObject("games")
+            val meta = listing.getJSONObject("meta")
+            val assets = p.string("uploadBaseUrl").ifBlank { url }
+            return CatalogPage(
+                listing.getJSONArray("data").objects().map { game(it, url, assets) },
+                consoles(p.getJSONArray("platforms")),
+                meta.getInt("currentPage") < meta.getInt("lastPage"),
+            )
+        }
+
+        fun parseDetail(html: String, url: String): GameDetails {
+            val p = props(html)
+            val obj = p.getJSONObject("game")
+            val groups = linkedMapOf<String, LinkedHashMap<String, MutableList<Mirror>>>()
+            val numbered =
+                Regex(
+                    """^(.*?)\s*[\[( -]*part\s+(\d+)\s*(?:of|/)\s*(\d+)[\])]?$""",
+                    RegexOption.IGNORE_CASE,
+                )
+            val expectedParts = mutableMapOf<String, Int>()
+            for (link in obj.getJSONArray("downloadLinks").objects()) {
+                require(link.string("type").isNotBlank()) {
+                    "AxeKin returned an unrecognized download entry."
+                }
+                if (link.string("type") != "base") continue
+                val target =
+                    link.string("url").toHttpUrlOrNull()?.takeIf { it.isHttps }
+                        ?: error("AxeKin returned an unreadable base-game link.")
+                val name = link.string("name").ifBlank { "Base game" }
+                val match = numbered.matchEntire(name)
+                val label = match?.groupValues?.get(1)?.trim()?.ifBlank { "Base game" } ?: name
+                val part = match?.groupValues?.get(2) ?: ""
+                if (match != null) expectedParts[label] = match.groupValues[3].toInt()
+                val mirrors =
+                    groups.getOrPut(label) { linkedMapOf() }.getOrPut(part) { mutableListOf() }
+                mirrors.add(Mirror(target.toString()))
+            }
+            val releases =
+                groups.flatMap { (label, parts) ->
+                    val expected = expectedParts[label]
+                    val ambiguous =
+                        expected == null && Regex("""(?i)\bpart\s*\d+""").containsMatchIn(label)
+                    val order = parts.entries.sortedBy { it.key.toIntOrNull() ?: 0 }
+                    if (
+                        expected != null &&
+                            (order.size != expected ||
+                                order.withIndex().any { (index, entry) ->
+                                    entry.key.toIntOrNull() != index + 1
+                                })
+                    ) {
+                        order.map {
+                            Release(
+                                "$label · part ${it.key} (incomplete set)",
+                                listOf(Part(it.key, it.value.distinct())),
+                            )
+                        }
+                    } else
+                        listOf(
+                            Release(
+                                if (ambiguous) "$label (incomplete set)" else label,
+                                order.map { Part(it.key, it.value.distinct()) },
+                            )
+                        )
+                }
+            return GameDetails(
+                game(obj, url, p.string("uploadBaseUrl").ifBlank { url }),
+                Jsoup.parse(obj.string("description")).text(),
+                releases,
+            )
+        }
+    }
+}
