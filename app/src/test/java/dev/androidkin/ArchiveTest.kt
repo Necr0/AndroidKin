@@ -63,6 +63,24 @@ class ArchiveTest {
     }
 
     @Test
+    fun readsRar5() {
+        val root = java.nio.file.Files.createTempDirectory("rar5").toFile()
+        try {
+            val archive = File(root, "sample.rar")
+            // Junrar v8.1.2 test fixture: src/test/resources/com/github/junrar/rar5.rar
+            javaClass.getResourceAsStream("/archives/sample-rar5.rar")!!.use { input ->
+                archive.outputStream().use { input.copyTo(it) }
+            }
+            val out = File(root, "out")
+            ArchiveReader.unpack(archive, out)
+            assertEquals("file1\r\n", File(out, "FILE1.TXT").readText())
+            assertEquals("file2\r\n", File(out, "FILE2.TXT").readText())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun consolePolicy() {
         assertEquals(Decision.UNPACK, ExtractionPolicy.decide("psp", "game.zip", "Automatic"))
         assertEquals(Decision.KEEP, ExtractionPolicy.decide("psp", "game.iso", "Automatic"))

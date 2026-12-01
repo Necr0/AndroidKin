@@ -63,7 +63,8 @@ class TransferService : Service() {
             try {
                 if (!recovered) {
                     dao.recover()
-                    // A process may exit after committing Ready but before freeing its staged bytes.
+                    // A process may exit after committing Ready but before freeing its staged
+                    // bytes.
                     for (dir in File(filesDir, "staging").listFiles().orEmpty()) {
                         val id = dir.name.toLongOrNull() ?: continue
                         if (dao.get(id)?.stage in setOf(Stage.READY, Stage.CANCELED)) {
@@ -111,7 +112,9 @@ class TransferService : Service() {
     private fun change(id: Long, edit: (Job) -> Job) =
         app.db.runInTransaction {
             val row = dao.get(id) ?: error("Missing queue entry.")
-            if (row.stage == Stage.CANCEL || stopping) throw InterruptedException()
+            if (row.stage == Stage.CANCEL || row.stage == Stage.PAUSING || stopping) {
+                throw InterruptedException()
+            }
             dao.update(edit(row))
         }
 
@@ -119,13 +122,17 @@ class TransferService : Service() {
         val id = initial.id
         val root = work(id)
         val publisher = Publisher(this, root)
+        val client = TransferClient(app.http)
+        val active = id to client
+        app.activeTransfer.set(active)
         var publishing = false
         var checkAt = 0L
         fun checkpoint() {
             if (stopping) throw InterruptedException()
             val now = SystemClock.elapsedRealtime()
             if (now >= checkAt) {
-                if (dao.get(id)?.stage == Stage.CANCEL) throw InterruptedException()
+                val stage = dao.get(id)?.stage
+                if (stage == Stage.CANCEL || stage == Stage.PAUSING) throw InterruptedException()
                 checkAt = now + 200
             }
         }
@@ -134,7 +141,6 @@ class TransferService : Service() {
             if (dest?.canWrite() != true) throw FolderUnavailable()
             val release = Release.decode(initial.release, initial.parts)
             val inputs = mutableListOf<File>()
-            val client = TransferClient(app.http)
             for ((index, part) in release.parts.withIndex()) {
                 checkpoint()
                 val doneDir = File(root, "done-$index")
@@ -323,10 +329,6 @@ class TransferService : Service() {
             root.deleteRecursively()
         } catch (e: Exception) {
             if (publishing) runCatching { publisher.rollback() }
-            if (dao.get(id)?.stage == Stage.CANCEL) {
-                cancel(initial)
-                return
-            }
             val state =
                 when (e) {
                     is NameConflict -> Stage.COLLISION
@@ -335,7 +337,30 @@ class TransferService : Service() {
                     is InterruptedException -> Stage.QUEUED
                     else -> Stage.ERROR
                 }
-            dao.stage(id, state, e.localizedMessage ?: "The operation could not finish.")
+            var canceled = false
+            app.db.runInTransaction {
+                val row = dao.get(id) ?: return@runInTransaction
+                when (row.stage) {
+                    Stage.CANCEL -> canceled = true
+                    Stage.PAUSING ->
+                        dao.update(
+                            row.copy(
+                                stage = Stage.PAUSED,
+                                bytes = File(root, "part-${row.part}.partial").length(),
+                                message = "",
+                            )
+                        )
+                    else ->
+                        dao.stage(
+                            id,
+                            state,
+                            e.localizedMessage ?: "The operation could not finish.",
+                        )
+                }
+            }
+            if (canceled) cancel(initial)
+        } finally {
+            app.activeTransfer.compareAndSet(active, null)
         }
     }
 

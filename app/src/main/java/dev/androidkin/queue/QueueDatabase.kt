@@ -6,6 +6,8 @@ import kotlinx.coroutines.flow.Flow
 object Stage {
     const val QUEUED = "Queued"
     const val ACTIVE = "Downloading"
+    const val PAUSING = "Pausing"
+    const val PAUSED = "Paused"
     const val UNPACK = "Extracting"
     const val PUBLISH = "Saving"
     const val HOST = "Open host"
@@ -79,10 +81,17 @@ abstract class Jobs {
 
     @Query("SELECT * FROM jobs WHERE stage='Queued' ORDER BY id LIMIT 1") abstract fun next(): Job?
 
-    @Query("SELECT count(*) FROM jobs WHERE stage IN ('Downloading','Extracting','Saving')")
+    @Query(
+        "SELECT count(*) FROM jobs WHERE stage IN ('Downloading','Pausing','Extracting','Saving')"
+    )
     abstract fun active(): Int
 
-    @Query("UPDATE jobs SET stage='Queued' WHERE stage IN ('Downloading','Extracting','Saving')")
+    @Query(
+        """
+        UPDATE jobs SET stage=CASE WHEN stage='Pausing' THEN 'Paused' ELSE 'Queued' END
+        WHERE stage IN ('Downloading','Pausing','Extracting','Saving')
+    """
+    )
     abstract fun recover()
 
     @Query("SELECT * FROM folders ORDER BY name") abstract fun folders(): Flow<List<ConsoleFolder>>

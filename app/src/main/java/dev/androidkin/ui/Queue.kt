@@ -41,7 +41,10 @@ fun QueueScreen(rows: List<Job>, action: (Job, String) -> Unit) {
                             color = mint,
                             style = MaterialTheme.typography.labelLarge,
                         )
-                        if (job.stage == Stage.ACTIVE) {
+                        if (
+                            job.stage == Stage.ACTIVE ||
+                                (job.stage in setOf(Stage.PAUSING, Stage.PAUSED) && job.bytes > 0)
+                        ) {
                             if (job.total > 0)
                                 LinearProgressIndicator(
                                     progress = {
@@ -49,7 +52,8 @@ fun QueueScreen(rows: List<Job>, action: (Job, String) -> Unit) {
                                     },
                                     modifier = Modifier.fillMaxWidth(),
                                 )
-                            else LinearProgressIndicator(Modifier.fillMaxWidth())
+                            else if (job.stage == Stage.ACTIVE)
+                                LinearProgressIndicator(Modifier.fillMaxWidth())
                             Text(
                                 Formatter.formatShortFileSize(context, job.bytes) +
                                     if (job.total > 0)
@@ -60,6 +64,9 @@ fun QueueScreen(rows: List<Job>, action: (Job, String) -> Unit) {
                         if (job.message.isNotBlank()) Text(job.message, color = muted)
                         val actions = buildList {
                             when (job.stage) {
+                                Stage.ACTIVE,
+                                Stage.QUEUED -> add("Pause")
+                                Stage.PAUSED -> add("Resume")
                                 Stage.HOST -> {
                                     add("Open host")
                                     add("Other hosts")

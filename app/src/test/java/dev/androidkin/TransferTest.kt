@@ -2,8 +2,14 @@ package dev.androidkin
 
 import dev.androidkin.transfer.*
 import java.io.File
+import java.io.RandomAccessFile
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.*
+import okio.Buffer
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -90,6 +96,348 @@ class TransferTest {
         }
 
     @Test
+    fun continuesAcrossMultipleValidatedRanges() =
+        runTransfer(
+            MockResponse()
+                .setResponseCode(206)
+                .addHeader("ETag", "\"same\"")
+                .addHeader("Content-Range", "bytes 3-5/9")
+                .addHeader("Content-Disposition", "attachment; filename=d.iso")
+                .setBody("def"),
+            MockResponse()
+                .setResponseCode(206)
+                .addHeader("ETag", "\"same\"")
+                .addHeader("Content-Range", "bytes 6-8/9")
+                .addHeader("Content-Disposition", "attachment; filename=d.iso")
+                .setBody("ghi"),
+        ) { c, u, f ->
+            f.writeText("abc")
+            assertTrue(c.fetch(u, f, validator = u + "\n\"same\"") is Fetch.Saved)
+            assertEquals("abcdefghi", f.readText())
+        }
+
+    @Test
+    fun largeDownloadRequestsTheRemainingChunk() {
+        val chunk = 32 * 1024 * 1024
+        val total = chunk + 4
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse()
+                    .addHeader("ETag", "\"same\"")
+                    .addHeader("Accept-Ranges", "bytes")
+                    .setBody(Buffer().write(ByteArray(total)))
+            )
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(206)
+                    .addHeader("ETag", "\"same\"")
+                    .addHeader("Content-Range", "bytes $chunk-${total - 1}/$total")
+                    .setBody("tail")
+            )
+            server.start()
+            val file = File.createTempFile("kin", ".partial")
+            try {
+                val url = server.url("/file.iso").toString()
+                assertEquals(
+                    Fetch.Saved("file.iso"),
+                    TransferClient(OkHttpClient(), allowHttp = true).fetch(url, file),
+                )
+                assertEquals(total.toLong(), file.length())
+                RandomAccessFile(file, "r").use {
+                    it.seek(chunk.toLong() - 1)
+                    assertEquals(0, it.read())
+                    val tail = ByteArray(4)
+                    it.readFully(tail)
+                    assertEquals("tail", tail.decodeToString())
+                }
+                assertNull(server.takeRequest().getHeader("Range"))
+                assertEquals("bytes=$chunk-${total - 1}", server.takeRequest().getHeader("Range"))
+            } finally {
+                file.delete()
+            }
+        }
+    }
+
+    @Test
+    fun largeRangesOverlapAndAreAppendedInByteOrder() {
+        val chunk = 32 * 1024 * 1024
+        val prefixSize = 128 * 1024
+        val tailStart = prefixSize + chunk
+        val total = tailStart + 3
+        val lastRangeStarted = CountDownLatch(1)
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val response = MockResponse().addHeader("ETag", "\"same\"")
+                        val range = request.getHeader("Range")
+                        if (range == null) {
+                            // The initial response supplies the prefix before parallel requests
+                            // start.
+                            return response
+                                .addHeader("Accept-Ranges", "bytes")
+                                .setBody(
+                                    Buffer().writeUtf8("start!").write(ByteArray(prefixSize - 6))
+                                )
+                                .setHeader("Content-Length", total)
+                        }
+                        if (request.getHeader("If-Range") != "\"same\"")
+                            return MockResponse().setResponseCode(400)
+                        response.setResponseCode(206)
+                        return when (range) {
+                            "bytes=$prefixSize-${tailStart - 1}" -> {
+                                if (!lastRangeStarted.await(5, TimeUnit.SECONDS))
+                                    return MockResponse().setResponseCode(503)
+                                response
+                                    .addHeader(
+                                        "Content-Range",
+                                        "bytes $prefixSize-${tailStart - 1}/$total",
+                                    )
+                                    .setBody(
+                                        Buffer().writeUtf8("middle").write(ByteArray(chunk - 6))
+                                    )
+                            }
+                            "bytes=$tailStart-${total - 1}" -> {
+                                lastRangeStarted.countDown()
+                                response
+                                    .addHeader(
+                                        "Content-Range",
+                                        "bytes $tailStart-${total - 1}/$total",
+                                    )
+                                    .setBody("end")
+                            }
+                            else -> MockResponse().setResponseCode(400)
+                        }
+                    }
+                }
+            server.start()
+            val file = File.createTempFile("kin", ".partial")
+            try {
+                val url = server.url("/file.iso").toString()
+                assertEquals(
+                    Fetch.Saved("file.iso"),
+                    TransferClient(OkHttpClient(), allowHttp = true).fetch(url, file),
+                )
+                assertEquals(0L, lastRangeStarted.count)
+                assertEquals(total.toLong(), file.length())
+                RandomAccessFile(file, "r").use {
+                    val prefix = ByteArray(6)
+                    it.readFully(prefix)
+                    assertEquals("start!", prefix.decodeToString())
+                    val middle = ByteArray(6)
+                    it.seek(prefixSize.toLong())
+                    it.readFully(middle)
+                    assertEquals("middle", middle.decodeToString())
+                    it.seek(tailStart.toLong() - 1)
+                    assertEquals(0, it.read())
+                    val tail = ByteArray(3)
+                    it.readFully(tail)
+                    assertEquals("end", tail.decodeToString())
+                }
+            } finally {
+                file.delete()
+            }
+        }
+    }
+
+    @Test
+    fun rejectedParallelRangeRetriesThroughTheSingleStreamPath() {
+        val chunk = 32 * 1024 * 1024
+        val total = chunk + 9
+        val firstRangeRequests = AtomicInteger()
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val response =
+                            MockResponse().setResponseCode(206).addHeader("ETag", "\"same\"")
+                        return when (request.getHeader("Range")) {
+                            "bytes=3-${chunk + 2}" ->
+                                response
+                                    .addHeader("Content-Range", "bytes 3-5/$total")
+                                    .setBody("def")
+                            "bytes=6-${chunk + 5}" ->
+                                if (firstRangeRequests.incrementAndGet() == 1) {
+                                    // The host refuses this request while the parallel window is
+                                    // open.
+                                    MockResponse().setResponseCode(429)
+                                } else {
+                                    response
+                                        .addHeader("Content-Range", "bytes 6-${chunk + 5}/$total")
+                                        .setBody(Buffer().write(ByteArray(chunk)))
+                                }
+                            "bytes=${chunk + 6}-${total - 1}" ->
+                                response
+                                    .addHeader(
+                                        "Content-Range",
+                                        "bytes ${chunk + 6}-${total - 1}/$total",
+                                    )
+                                    .setBody("end")
+                            else -> MockResponse().setResponseCode(400)
+                        }
+                    }
+                }
+            server.start()
+            val file = File.createTempFile("kin", ".partial")
+            try {
+                file.writeText("abc")
+                val url = server.url("/file.iso").toString()
+                assertEquals(
+                    Fetch.Saved("file.iso"),
+                    TransferClient(OkHttpClient(), allowHttp = true)
+                        .fetch(url, file, validator = "$url\n\"same\""),
+                )
+                assertEquals(2, firstRangeRequests.get())
+                assertEquals(total.toLong(), file.length())
+                assertFalse(File(file.parentFile, "${file.name}.ranges").exists())
+            } finally {
+                file.delete()
+            }
+        }
+    }
+
+    @Test
+    fun cancelStopsAllParallelCallsAndKeepsTheCommittedPrefix() {
+        val chunk = 32 * 1024 * 1024
+        val total = chunk + 9
+        val rangesStarted = CountDownLatch(2)
+        val resume = Executors.newSingleThreadExecutor()
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse =
+                        when (request.getHeader("Range")) {
+                            "bytes=3-${chunk + 2}" ->
+                                MockResponse()
+                                    .setResponseCode(206)
+                                    .addHeader("ETag", "\"same\"")
+                                    .addHeader("Content-Range", "bytes 3-5/$total")
+                                    .setBody("def")
+                            "bytes=6-${chunk + 5}",
+                            "bytes=${chunk + 6}-${total - 1}" -> {
+                                rangesStarted.countDown()
+                                MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+                            }
+                            else -> MockResponse().setResponseCode(400)
+                        }
+                }
+            server.start()
+            val file = File.createTempFile("kin", ".partial")
+            val client = TransferClient(OkHttpClient(), allowHttp = true)
+            try {
+                file.writeText("abc")
+                val url = server.url("/file.iso").toString()
+                val transfer =
+                    resume.submit {
+                        assertThrows(InterruptedException::class.java) {
+                            client.fetch(url, file, validator = "$url\n\"same\"")
+                        }
+                    }
+                assertTrue(rangesStarted.await(5, TimeUnit.SECONDS))
+                client.cancel()
+                transfer.get(5, TimeUnit.SECONDS)
+                assertEquals("abcdef", file.readText())
+                assertFalse(File(file.parentFile, "${file.name}.ranges").exists())
+            } finally {
+                client.cancel()
+                resume.shutdownNow()
+                file.delete()
+            }
+        }
+    }
+
+    @Test
+    fun droppedConnectionRetriesFromTheBytesAlreadyWritten() {
+        val contents = "a".repeat(256 * 1024)
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val start =
+                            request
+                                .getHeader("Range")
+                                ?.substringAfter("bytes=")
+                                ?.substringBefore("-")
+                                ?.toInt()
+                        val response = MockResponse().addHeader("ETag", "\"same\"")
+                        return if (start == null) {
+                            response
+                                .setBody(contents)
+                                .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+                        } else {
+                            response
+                                .setResponseCode(206)
+                                .addHeader(
+                                    "Content-Range",
+                                    "bytes $start-${contents.lastIndex}/${contents.length}",
+                                )
+                                .setBody(contents.substring(start))
+                        }
+                    }
+                }
+            server.start()
+            val file = File.createTempFile("kin", ".partial")
+            try {
+                val url = server.url("/file.iso").toString()
+                assertEquals(
+                    Fetch.Saved("file.iso"),
+                    TransferClient(OkHttpClient(), allowHttp = true).fetch(url, file),
+                )
+                assertEquals(contents, file.readText())
+                assertEquals(2, server.requestCount)
+            } finally {
+                file.delete()
+            }
+        }
+    }
+
+    @Test
+    fun canceledTransferKeepsPrefixForAResumedDownload() {
+        val contents = "a".repeat(256 * 1024)
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse()
+                    .addHeader("ETag", "\"same\"")
+                    .addHeader("Content-Disposition", "attachment; filename=d.iso")
+                    .setBody(contents)
+            )
+            server.start()
+            val url = server.url("/file").toString()
+            val file = File.createTempFile("kin", ".partial")
+            try {
+                val client = TransferClient(OkHttpClient(), allowHttp = true)
+                var validator = ""
+                assertThrows(InterruptedException::class.java) {
+                    client.fetch(url, file, onHeaders = { tag, _ -> validator = tag }) { bytes, _ ->
+                        if (bytes > 0) client.cancel()
+                    }
+                }
+                val offset = file.length().toInt()
+                assertTrue(offset in 1 until contents.length)
+                server.enqueue(
+                    MockResponse()
+                        .setResponseCode(206)
+                        .addHeader("ETag", "\"same\"")
+                        .addHeader(
+                            "Content-Range",
+                            "bytes $offset-${contents.lastIndex}/${contents.length}",
+                        )
+                        .setBody(contents.substring(offset))
+                )
+                val resumed =
+                    TransferClient(OkHttpClient(), allowHttp = true)
+                        .fetch(url, file, validator, suggestedName = "d.iso")
+                assertEquals(Fetch.Saved("d.iso"), resumed)
+                assertEquals(contents, file.readText())
+                server.takeRequest()
+                assertTrue(server.takeRequest().getHeader("Range")!!.startsWith("bytes=$offset-"))
+            } finally {
+                file.delete()
+            }
+        }
+    }
+
+    @Test
     fun changedUrlCannotAppendUnderMatchingTag() {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setResponseCode(302).addHeader("Location", "/new"))
@@ -106,7 +454,7 @@ class TransferTest {
                 f.writeText("old")
                 TransferClient(OkHttpClient(), allowHttp = true)
                     .fetch(u, f, validator = u + "\n\"same\"")
-                assertEquals("bytes=3-", server.takeRequest().getHeader("Range"))
+                assertEquals("bytes=3-33554434", server.takeRequest().getHeader("Range"))
                 assertNull(server.takeRequest().getHeader("Range"))
                 assertEquals("new", f.readText())
             } finally {
@@ -129,7 +477,7 @@ class TransferTest {
                 .setBody("new")
         ) { c, u, f ->
             f.writeText("old")
-            assertTrue(c.fetch(u, f, validator = "\"old\"") is Fetch.Saved)
+            assertTrue(c.fetch(u, f, validator = u + "\n\"old\"") is Fetch.Saved)
             assertEquals("new", f.readText())
         }
 }

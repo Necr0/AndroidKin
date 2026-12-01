@@ -29,6 +29,7 @@ class JourneyTest {
         app.startActivity(
             Intent(app, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         )
+        assertTrue("Game card shows its size", device.wait(Until.hasObject(By.text("1 KB")), 15000))
         tap("AndroidKin transfer sample")
         tap("Download")
         val create =
@@ -61,10 +62,21 @@ class JourneyTest {
             app.transferStarted.await(25, java.util.concurrent.TimeUnit.SECONDS),
         )
         try {
+            tap("Pause")
+            assertTrue(device.wait(Until.hasObject(By.textStartsWith("Pausing")), 5000))
+        } finally {
+            app.allowTransfer.countDown()
+        }
+        try {
+            tap("Resume")
+            assertTrue(
+                "The resumed download started",
+                app.resumedTransferStarted.await(15, java.util.concurrent.TimeUnit.SECONDS),
+            )
             device.pressHome()
             device.sleep()
         } finally {
-            app.allowTransfer.countDown()
+            app.allowResumedTransfer.countDown()
         }
         val deadline = SystemClock.elapsedRealtime() + 60000
         var stage = ""

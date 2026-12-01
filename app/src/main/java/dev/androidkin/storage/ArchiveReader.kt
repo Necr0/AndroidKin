@@ -1,6 +1,7 @@
 package dev.androidkin.storage
 
 import com.github.junrar.Archive
+import com.github.junrar.ArchiveOptions
 import java.io.*
 import java.util.zip.CRC32
 import java.util.zip.CheckedInputStream
@@ -153,20 +154,24 @@ object ArchiveReader {
                         }
                     }
                 "rar" ->
-                    Archive(file).use { archive ->
-                        require(!archive.isEncrypted) { "Encrypted RAR archive." }
-                        for (e in archive.fileHeaders) {
-                            require(!e.isEncrypted) { "Encrypted RAR entry." }
-                            // A continued volume requires the entire set and a compatible volume
-                            // reader.
-                            require(!e.isSplitBefore && !e.isSplitAfter) {
-                                "Save the multipart RAR set to open it together."
-                            }
-                            entry(e.fileName, e.isDirectory, e.fullUnpackSize) {
-                                archive.extractFile(e, it)
+                    Archive(
+                            file,
+                            ArchiveOptions.builder().maxDictionarySize(128L * 1024 * 1024).build(),
+                        )
+                        .use { archive ->
+                            require(!archive.isEncrypted) { "Encrypted RAR archive." }
+                            require(!archive.hasBrokenHeaders()) { "Damaged RAR archive." }
+                            for (e in archive.fileHeaders) {
+                                require(!e.isEncrypted) { "Encrypted RAR entry." }
+                                require(e.redirection == null) { "Unsupported RAR link entry." }
+                                require(!e.isSplitBefore && !e.isSplitAfter) {
+                                    "Save the multipart RAR set to open it together."
+                                }
+                                entry(e.fileName, e.isDirectory, e.fullUnpackSize) {
+                                    archive.extractFile(e, it)
+                                }
                             }
                         }
-                    }
                 else -> error("Unsupported archive format.")
             }
             check(root.walkTopDown().any { it.isFile }) { "The archive contains no files." }

@@ -17,6 +17,7 @@ data class Game(
     val url: String,
     val cover: String?,
     val consoles: List<Console>,
+    val size: String? = null,
 )
 
 data class CatalogPage(val games: List<Game>, val consoles: List<Console>, val hasNext: Boolean)
@@ -116,7 +117,13 @@ class AxeKinCatalog(
                 obj.string("coverImage").takeIf(String::isNotBlank)?.let {
                     assets.toHttpUrl().resolve(it)?.toString()
                 }
-            return Game(obj.getString("title"), url, cover, consoles(obj.getJSONArray("platforms")))
+            return Game(
+                obj.getString("title"),
+                url,
+                cover,
+                consoles(obj.getJSONArray("platforms")),
+                obj.string("fileSize").takeIf(String::isNotBlank),
+            )
         }
 
         fun parsePage(html: String, url: String): CatalogPage {

@@ -18,12 +18,19 @@ class JourneyRunner : AndroidJUnitRunner() {
 class JourneyApp : KinApp() {
     val transferStarted = java.util.concurrent.CountDownLatch(1)
     val allowTransfer = java.util.concurrent.CountDownLatch(1)
+    val resumedTransferStarted = java.util.concurrent.CountDownLatch(1)
+    val allowResumedTransfer = java.util.concurrent.CountDownLatch(1)
     override val http by lazy {
         OkHttpClient.Builder()
             .addInterceptor { chain ->
                 if (chain.request().url.host == "codeload.github.com") {
-                    transferStarted.countDown()
-                    check(allowTransfer.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                    if (transferStarted.count > 0) {
+                        transferStarted.countDown()
+                        check(allowTransfer.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                    } else {
+                        resumedTransferStarted.countDown()
+                        check(allowResumedTransfer.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                    }
                 }
                 chain.proceed(chain.request())
             }
@@ -32,7 +39,7 @@ class JourneyApp : KinApp() {
     override val catalog by lazy {
         val console = """{"name":"PlayStation Portable","slug":"psp"}"""
         val game =
-            """{"title":"AndroidKin transfer sample","description":"An openly accessible test archive.","slug":"demo","platforms":[$console],
+            """{"title":"AndroidKin transfer sample","description":"An openly accessible test archive.","slug":"demo","fileSize":"1 KB","platforms":[$console],
             "downloadLinks":[{"url":"https://codeload.github.com/octocat/Hello-World/zip/refs/heads/master","type":"base"}]}"""
         val fixture =
             OkHttpClient.Builder()

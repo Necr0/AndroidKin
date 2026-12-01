@@ -70,6 +70,20 @@ class CatalogTest {
     }
 
     @Test
+    fun listingReadsTheAdvertisedSizeWhenAvailable() {
+        val data =
+            page(
+                """{"games":{"data":[
+                {"title":"Demo","slug":"demo","platforms":[],"fileSize":" 5.5 GB "},
+                {"title":"Other","slug":"other","platforms":[],"fileSize":null}
+            ],"meta":{"currentPage":1,"lastPage":1}},"platforms":[]}"""
+            )
+        val games = AxeKinCatalog.parsePage(data, source).games
+        assertEquals("5.5 GB", games.first().size)
+        assertNull(games.last().size)
+    }
+
+    @Test
     fun knownEmptyCatalogIsValid() {
         val p =
             AxeKinCatalog.parsePage(

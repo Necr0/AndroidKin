@@ -110,6 +110,7 @@ class MainActivity : ComponentActivity() {
                             setOf(
                                 Stage.QUEUED,
                                 Stage.ACTIVE,
+                                Stage.PAUSING,
                                 Stage.UNPACK,
                                 Stage.PUBLISH,
                                 Stage.CANCEL,
@@ -288,17 +289,30 @@ class MainActivity : ComponentActivity() {
         var rename by remember { mutableStateOf<Job?>(null) }
         fun action(job: Job, label: String) {
             when (label) {
+                "Pause",
                 "Cancel" ->
-                    write(true) {
+                    write(kick = label == "Cancel") {
+                        var transfer: TransferClient? = null
                         app.db.runInTransaction {
-                            val current = app.jobs.get(job.id)
-                            if (
-                                current != null &&
-                                    current.stage !in setOf(Stage.READY, Stage.CANCELED)
-                            )
-                                app.jobs.stage(job.id, Stage.CANCEL, "")
+                            val current = app.jobs.get(job.id) ?: return@runInTransaction
+                            val next =
+                                when {
+                                    label == "Cancel" &&
+                                        current.stage !in setOf(Stage.READY, Stage.CANCELED) ->
+                                        Stage.CANCEL
+                                    label == "Pause" && current.stage == Stage.ACTIVE ->
+                                        Stage.PAUSING
+                                    label == "Pause" && current.stage == Stage.QUEUED ->
+                                        Stage.PAUSED
+                                    else -> return@runInTransaction
+                                }
+                            transfer =
+                                app.activeTransfer.get()?.takeIf { it.first == job.id }?.second
+                            app.jobs.stage(job.id, next, "")
                         }
+                        transfer?.cancel()
                     }
+                "Resume" -> edit(job) { it.copy(stage = Stage.QUEUED, message = "") }
                 "Retry" -> edit(job) { it.copy(stage = Stage.QUEUED, missing = "[]", message = "") }
                 "Save archive",
                 "Extract" ->

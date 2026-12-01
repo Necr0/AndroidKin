@@ -63,12 +63,29 @@ fun Browse(
                         color = panel,
                     ) {
                         Column {
-                            AsyncImage(
-                                model = game.cover,
-                                contentDescription = null,
-                                modifier = Modifier.fillMaxWidth().aspectRatio(.84f),
-                                contentScale = ContentScale.Crop,
-                            )
+                            Box {
+                                AsyncImage(
+                                    model = game.cover,
+                                    contentDescription = null,
+                                    modifier = Modifier.fillMaxWidth().aspectRatio(.84f),
+                                    contentScale = ContentScale.Crop,
+                                )
+                                game.size?.let { size ->
+                                    Surface(
+                                        modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
+                                        shape = MaterialTheme.shapes.small,
+                                        color = MaterialTheme.colorScheme.surface,
+                                    ) {
+                                        Text(
+                                            size,
+                                            Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
                             Text(
                                 game.title,
                                 Modifier.padding(horizontal = 9.dp, vertical = 6.dp),

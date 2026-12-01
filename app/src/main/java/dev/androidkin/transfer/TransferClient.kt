@@ -1,12 +1,20 @@
 package dev.androidkin.transfer
 
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.URLDecoder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 
 sealed interface Fetch {
     data class Saved(val name: String) : Fetch
@@ -18,6 +26,14 @@ sealed interface Fetch {
 
 class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false) {
     private val client = http.newBuilder().followRedirects(false).followSslRedirects(false).build()
+
+    private val canceled = AtomicBoolean()
+    private val activeCalls = ConcurrentHashMap.newKeySet<Call>()
+
+    fun cancel() {
+        canceled.set(true)
+        activeCalls.forEach(Call::cancel)
+    }
 
     fun fetch(
         url: String,
@@ -31,10 +47,20 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
         progress: (Long, Long) -> Unit = { _, _ -> },
     ): Fetch {
         var current = url.toHttpUrl()
-        val savedUrl = validator.substringBefore('\n', "")
-        val savedTag = validator.substringAfter('\n', "")
-        var resume = file.length().takeIf { savedTag.isNotBlank() } ?: 0L
-        repeat(15) {
+        var savedUrl = validator.substringBefore('\n', "")
+        var savedTag = validator.substringAfter('\n', "")
+        var offset = file.length().takeIf { savedTag.isNotBlank() } ?: 0L
+        var knownTotal = -1L
+        var name = suggestedName
+        var split = true
+        var parallel = true
+        var redirects = 0
+        var retries = 0
+        val buffer = ByteArray(128 * 1024)
+        val staging = File(file.absoluteFile.parentFile, "${file.name}.ranges")
+        staging.deleteRecursively()
+        while (true) {
+            checkCanceled()
             require(current.isHttps || allowHttp) { "Unsupported redirect protocol." }
             val request = Request.Builder().url(current).header("Accept-Encoding", "identity")
             cookie(current.toString())
@@ -43,83 +69,342 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
             if (userAgent.isNotBlank()) request.header("User-Agent", userAgent)
             val ref = runCatching { referer.toHttpUrl() }.getOrNull()
             if (ref != null && sameOrigin(ref, current)) request.header("Referer", referer)
-            val wantsRange = resume > 0 && current.toString() == savedUrl
-            if (wantsRange) request.header("Range", "bytes=$resume-").header("If-Range", savedTag)
-            client.newCall(request.build()).execute().use { r ->
-                if (r.code in listOf(301, 302, 303, 307, 308)) {
-                    current =
-                        r.header("Location")?.let { current.resolve(it) }
-                            ?: error("Invalid host redirect.")
-                    return@repeat
-                }
-                if (r.code == 404 || r.code == 410) return Fetch.Gone
-                if (r.code == 403 || r.code == 401) return Fetch.Browser(current.toString())
-                if (r.code == 416 && resume > 0) {
-                    resume = 0
-                    return@repeat
-                }
-                if (!r.isSuccessful) throw IOException("Host returned HTTP ${r.code}.")
-                val body = r.body ?: error("Host sent an empty response.")
-                val tag = r.header("ETag").orEmpty().takeUnless { it.startsWith("W/") }.orEmpty()
-                val range =
-                    Regex("""bytes (\d+)-(\d+)/(\d+)""")
-                        .matchEntire(r.header("Content-Range").orEmpty())
-                if (
-                    r.code == 206 &&
-                        (!wantsRange ||
-                            range?.groupValues?.get(1)?.toLongOrNull() != resume ||
-                            tag != savedTag)
-                ) {
-                    check(resume > 0) { "Host returned an unexpected partial file." }
-                    resume = 0
-                    return@repeat
-                }
-                val mime = r.header("Content-Type").orEmpty().substringBefore(';').lowercase()
-                val probe = r.peekBody(1024).string().trimStart('\uFEFF', ' ', '\r', '\n', '\t')
-                val disposition = r.header("Content-Disposition")
-                val name = filename(disposition, suggestedName, current.pathSegments.last())
-                val pageType =
-                    mime.startsWith("text/") ||
-                        mime.startsWith("image/") ||
-                        "json" in mime ||
-                        "xml" in mime
-                val pageBody =
-                    probe.startsWith("<") || probe.startsWith("{") || probe.startsWith("[")
-                val plausibleName = name.substringAfterLast('.', "").lowercase() in fileExtensions
-                val hasAttachment = disposition?.startsWith("attachment", ignoreCase = true) == true
-                if (pageType || (r.code != 206 && pageBody) || (!hasAttachment && !plausibleName))
-                    return Fetch.Browser(current.toString())
-                val offset = if (r.code == 206) resume else 0
-                val size = body.contentLength()
-                val total = if (r.code == 206) range!!.groupValues[3].toLong() else size
-                java.io.FileOutputStream(file, offset > 0).use { output ->
-                    onHeaders(if (tag.isEmpty()) "" else current.toString() + "\n" + tag, name)
-                    var count = offset
-                    progress(count, total)
-                    val input = body.byteStream()
-                    val buffer = ByteArray(128 * 1024)
-                    while (true) {
-                        val n = input.read(buffer)
-                        if (n < 0) break
-                        output.write(buffer, 0, n)
-                        count += n
-                        progress(count, total)
+            val wantsRange = offset > 0 && current.toString() == savedUrl
+            val availableEnd = if (knownTotal > offset) knownTotal - 1 else Long.MAX_VALUE
+            val lastByte = offset + minOf(CHUNK_BYTES - 1, availableEnd - offset)
+            if (wantsRange) {
+                request.header("Range", "bytes=$offset-$lastByte").header("If-Range", savedTag)
+            }
+            val outgoing = request.build()
+            val call = client.newCall(outgoing)
+            track(call)
+            var startParallel = false
+            try {
+                val response = readFromHost { call.execute() }
+                response.use {
+                    if (response.code in listOf(301, 302, 303, 307, 308)) {
+                        if (++redirects >= 15)
+                            throw IOException("The host redirected too many times.")
+                        if (wantsRange) split = false
+                        current =
+                            response.header("Location")?.let { current.resolve(it) }
+                                ?: error("Invalid host redirect.")
+                        return@use
                     }
-                    check(count > 0 && (total < 0 || count == total)) {
-                        "Incomplete transfer. Retry to continue."
+                    if (response.code == 404 || response.code == 410) return Fetch.Gone
+                    if (response.code == 403 || response.code == 401)
+                        return Fetch.Browser(current.toString())
+                    val partial = response.code == 206
+                    val range =
+                        if (partial) contentRange(response.header("Content-Range")) else null
+                    val tag = responseValidator(response, savedTag.takeIf { wantsRange && partial })
+                    if (partial && !wantsRange)
+                        throw IOException("Host returned an unexpected partial file.")
+                    if (
+                        wantsRange &&
+                            (response.code == 416 ||
+                                (partial &&
+                                    (range == null ||
+                                        range.first != offset ||
+                                        range.last > lastByte ||
+                                        tag != savedTag ||
+                                        (knownTotal > 0 && knownTotal != range.total))))
+                    ) {
+                        offset = 0
+                        knownTotal = -1
+                        split = false
+                        return@use
                     }
-                    output.fd.sync()
+                    if (!response.isSuccessful)
+                        throw IOException("Host returned HTTP ${response.code}.")
+                    val body = response.body ?: error("Host sent an empty response.")
+                    val size = body.contentLength()
+                    if (!hasIdentityEncoding(response)) {
+                        throw IOException("Host returned an unsupported content encoding.")
+                    }
+                    val disposition = response.header("Content-Disposition")
+                    name = filename(disposition, name, current.pathSegments.last())
+                    if (isHostPage(response, disposition, name, partial)) {
+                        return Fetch.Browser(current.toString())
+                    }
+                    if (!partial) offset = 0
+                    val total = range?.total ?: size
+                    val slice =
+                        !partial &&
+                            !wantsRange &&
+                            split &&
+                            tag.isNotEmpty() &&
+                            size > CHUNK_BYTES &&
+                            response.header("Accept-Ranges")?.equals("bytes", ignoreCase = true) ==
+                                true
+                    // Keep a small prefix from the original stream before starting parallel
+                    // requests.
+                    val end =
+                        when {
+                            range != null -> range.last + 1
+                            slice && parallel && size - CHUNK_BYTES > PARALLEL_START_BYTES ->
+                                PARALLEL_START_BYTES
+                            slice -> CHUNK_BYTES
+                            else -> size
+                        }
+                    if (range != null && size >= 0 && size != end - offset) {
+                        offset = 0
+                        knownTotal = -1
+                        split = false
+                        return@use
+                    }
+                    FileOutputStream(file, partial).use { output ->
+                        savedUrl = current.toString()
+                        savedTag = tag
+                        knownTotal = total
+                        onHeaders(if (tag.isEmpty()) "" else "$savedUrl\n$tag", name)
+                        progress(offset, total)
+                        val input = body.byteStream()
+                        while (end < 0 || offset < end) {
+                            checkCanceled()
+                            val limit =
+                                if (end < 0) buffer.size
+                                else minOf(buffer.size.toLong(), end - offset).toInt()
+                            val count = readFromHost { input.read(buffer, 0, limit) }
+                            if (count < 0) break
+                            output.write(buffer, 0, count)
+                            offset += count
+                            progress(offset, total)
+                        }
+                        if (offset == 0L || (end >= 0 && offset != end)) {
+                            throw ReadFailure(
+                                IOException("Incomplete transfer. Retry to continue.")
+                            )
+                        }
+                        if (partial && size < 0 && readFromHost { input.read() } != -1) {
+                            output.channel.truncate(range!!.first)
+                            throw IOException("Host sent more bytes than its range declared.")
+                        }
+                        output.fd.sync()
+                    }
+                    if (total < 0 || offset == total) return Fetch.Saved(name)
+                    retries = 0
+                    startParallel =
+                        parallel && split && (slice || partial) && total - offset > CHUNK_BYTES
                 }
-                return Fetch.Saved(name)
+            } catch (failure: ReadFailure) {
+                checkCanceled()
+                if (offset == 0L || savedTag.isEmpty() || ++retries > 2) throw failure.cause!!
+            } finally {
+                activeCalls.remove(call)
+            }
+            if (startParallel) {
+                offset =
+                    downloadParallel(
+                        outgoing,
+                        file,
+                        staging,
+                        offset,
+                        knownTotal,
+                        savedTag,
+                        progress,
+                    )
+                checkCanceled()
+                if (offset == knownTotal) return Fetch.Saved(name)
+                // Retry from the last committed byte using the existing single-stream path.
+                parallel = false
             }
         }
-        throw IOException("The host redirected too many times.")
+    }
+
+    private class PendingRange(val bounds: ContentRange, val staged: File, val call: Call) {
+        var complete = false
+    }
+
+    private fun downloadParallel(
+        request: Request,
+        file: File,
+        staging: File,
+        start: Long,
+        total: Long,
+        validator: String,
+        progress: (Long, Long) -> Unit,
+    ): Long {
+        if (!staging.mkdir()) return start
+        val workers = Executors.newFixedThreadPool(PARALLEL_RANGES)
+        val completed = ExecutorCompletionService<PendingRange?>(workers)
+        val pending = ArrayDeque<PendingRange>()
+        var offset = start
+        var next = start
+        try {
+            while (offset < total) {
+                checkCanceled()
+                while (pending.size < PARALLEL_RANGES && next < total) {
+                    val end = next + minOf(CHUNK_BYTES, total - next)
+                    val bounds = ContentRange(next, end - 1, total)
+                    val rangeRequest =
+                        request
+                            .newBuilder()
+                            .header("Range", "bytes=${bounds.first}-${bounds.last}")
+                            .header("If-Range", validator)
+                            .build()
+                    val range =
+                        PendingRange(
+                            bounds,
+                            File(staging, next.toString()),
+                            client.newCall(rangeRequest),
+                        )
+                    pending.addLast(range)
+                    completed.submit { if (stageRange(range, validator)) range else null }
+                    next = end
+                }
+
+                val finished = completed.poll(250, TimeUnit.MILLISECONDS)
+                checkCanceled()
+                if (finished != null) {
+                    val range = finished.get() ?: return offset
+                    range.complete = true
+                    // Out-of-order bytes stay separate so the main file is always a resumable
+                    // prefix.
+                    while (pending.firstOrNull()?.complete == true) {
+                        checkCanceled()
+                        val ready = pending.removeFirst()
+                        FileOutputStream(file, true).use { output ->
+                            ready.staged.inputStream().use { it.copyTo(output, 128 * 1024) }
+                            output.fd.sync()
+                        }
+                        offset = ready.bounds.last + 1
+                        ready.staged.delete()
+                    }
+                }
+                progress(offset + pending.sumOf { it.staged.length() }, total)
+            }
+            return offset
+        } finally {
+            pending.forEach { it.call.cancel() }
+            workers.shutdown()
+            try {
+                while (!workers.awaitTermination(1, TimeUnit.SECONDS)) {
+                    // OkHttp calls have been canceled. Wait for staging files to close.
+                }
+            } finally {
+                staging.deleteRecursively()
+            }
+        }
+    }
+
+    private fun stageRange(range: PendingRange, validator: String): Boolean {
+        track(range.call)
+        try {
+            range.call.execute().use { response ->
+                val bounds = range.bounds
+                if (
+                    response.code != 206 ||
+                        contentRange(response.header("Content-Range")) != bounds ||
+                        responseValidator(response, validator) != validator ||
+                        !hasIdentityEncoding(response) ||
+                        isHostPage(response, null, "", partial = true)
+                )
+                    return false
+                val body = response.body ?: return false
+                val length = bounds.last - bounds.first + 1
+                val advertised = body.contentLength()
+                if (advertised >= 0 && advertised != length) return false
+                val buffer = ByteArray(128 * 1024)
+                var remaining = length
+                val input = body.byteStream()
+                range.staged.outputStream().use { output ->
+                    while (remaining > 0) {
+                        if (canceled.get()) return false
+                        val count =
+                            input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                        if (count < 0) return false
+                        output.write(buffer, 0, count)
+                        remaining -= count
+                    }
+                    return input.read() == -1
+                }
+            }
+        } catch (_: IOException) {
+            return false
+        } finally {
+            activeCalls.remove(range.call)
+        }
+    }
+
+    private fun track(call: Call) {
+        activeCalls.add(call)
+        if (canceled.get()) call.cancel()
+    }
+
+    private fun checkCanceled() {
+        if (canceled.get()) throw InterruptedException()
+    }
+
+    private fun hasIdentityEncoding(response: Response) =
+        response.header("Content-Encoding", "identity")?.equals("identity", true) == true
+
+    private class ReadFailure(cause: IOException) : IOException(cause.message, cause)
+
+    private inline fun <T> readFromHost(read: () -> T): T =
+        try {
+            read()
+        } catch (e: IOException) {
+            throw ReadFailure(e)
+        }
+
+    private data class ContentRange(val first: Long, val last: Long, val total: Long)
+
+    private fun contentRange(value: String?): ContentRange? {
+        val fields = contentRangePattern.matchEntire(value.orEmpty())?.groupValues ?: return null
+        val first = fields[1].toLongOrNull() ?: return null
+        val last = fields[2].toLongOrNull() ?: return null
+        val total = fields[3].toLongOrNull() ?: return null
+        return ContentRange(first, last, total).takeIf { first <= last && last < total }
     }
 
     private fun sameOrigin(a: HttpUrl, b: HttpUrl) =
         a.scheme == b.scheme && a.host == b.host && a.port == b.port
 
+    private fun isHostPage(
+        response: Response,
+        disposition: String?,
+        name: String,
+        partial: Boolean,
+    ): Boolean {
+        val mime = response.header("Content-Type").orEmpty().substringBefore(';').lowercase()
+        if (
+            mime.startsWith("text/") || mime.startsWith("image/") || "json" in mime || "xml" in mime
+        ) {
+            return true
+        }
+        // A verified range belongs to a file already inspected at byte zero.
+        if (partial) return false
+        val probe =
+            readFromHost { response.peekBody(1024).string() }
+                .trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+        val looksLikePage = probe.startsWith("<") || probe.startsWith("{") || probe.startsWith("[")
+        val hasAttachment = disposition?.startsWith("attachment", ignoreCase = true) == true
+        return looksLikePage ||
+            (!hasAttachment && name.substringAfterLast('.', "").lowercase() !in fileExtensions)
+    }
+
+    private fun responseValidator(response: Response, previous: String?): String {
+        val etag = response.header("ETag").orEmpty()
+        val strongTag = etag.length >= 2 && etag.startsWith('"') && etag.endsWith('"')
+        if (previous?.startsWith('"') == true || (previous == null && strongTag)) {
+            return etag.takeIf { strongTag }.orEmpty()
+        }
+        val modified = response.headers.getDate("Last-Modified") ?: return ""
+        val date = response.headers.getDate("Date")
+        // A Last-Modified date is strong when it predates the response Date by at least 60 seconds.
+        return response
+            .header("Last-Modified")
+            .orEmpty()
+            .takeIf { previous != null || (date != null && date.time - modified.time >= 60_000) }
+            .orEmpty()
+    }
+
     companion object {
+        private const val CHUNK_BYTES = 32L * 1024 * 1024
+        private const val PARALLEL_START_BYTES = 128L * 1024
+        private const val PARALLEL_RANGES = 3
+        private val contentRangePattern = Regex("""bytes (\d+)-(\d+)/(\d+)""")
         private val fileExtensions =
             setOf(
                 "zip",
