@@ -102,6 +102,7 @@ class Publisher(private val context: Context, private val work: File) {
         }
         val base = if (container.isBlank()) root else fresh(root, container)
         val dirs = mutableMapOf("" to base)
+        val buffer = ByteArray(1024 * 1024)
         for ((file, rel) in entries) {
             checkpoint()
             val segments = rel.split('/')
@@ -117,12 +118,11 @@ class Publisher(private val context: Context, private val work: File) {
             val d = remember(parent.createFile("application/octet-stream", name), name)
             context.contentResolver.openOutputStream(d.uri, "w")?.use { out ->
                 file.inputStream().use { input ->
-                    val buf = ByteArray(131072)
                     while (true) {
                         checkpoint()
-                        val n = input.read(buf)
+                        val n = input.read(buffer)
                         if (n < 0) break
-                        out.write(buf, 0, n)
+                        out.write(buffer, 0, n)
                     }
                 }
             } ?: throw FolderUnavailable()

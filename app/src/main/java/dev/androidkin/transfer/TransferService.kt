@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.IBinder
 import android.os.SystemClock
+import android.util.Log
 import android.webkit.CookieManager
 import androidx.documentfile.provider.DocumentFile
 import dev.androidkin.*
@@ -169,30 +170,32 @@ class TransferService : Service() {
                 val temp = File(root, "part-$index.partial")
                 var updateAt = 0L
                 val result =
-                    client.fetch(
-                        target,
-                        temp,
-                        job.validator,
-                        job.agent,
-                        cookie = { CookieManager.getInstance().getCookie(it) },
-                        referer = job.referer,
-                        suggestedName = job.filename,
-                        expectedTotal = job.total,
-                        refreshFrom = host.takeIf { Mirror(it).viking }.orEmpty(),
-                        onHeaders = { tag, name -> dao.headers(id, tag, name) },
-                    ) { bytes, total ->
-                        checkpoint()
-                        val now = SystemClock.elapsedRealtime()
-                        if (now >= updateAt || bytes == total) {
-                            dao.progress(id, bytes, total)
-                            notices.notify(
-                                21,
-                                notification(
-                                    job.title,
-                                    "Downloading · ${android.text.format.Formatter.formatShortFileSize(this,bytes)}",
-                                ),
-                            )
-                            updateAt = now + 500
+                    timedPhase(id, "download part=${index + 1}") {
+                        client.fetch(
+                            target,
+                            temp,
+                            job.validator,
+                            job.agent,
+                            cookie = { CookieManager.getInstance().getCookie(it) },
+                            referer = job.referer,
+                            suggestedName = job.filename,
+                            expectedTotal = job.total,
+                            refreshFrom = host.takeIf { Mirror(it).viking }.orEmpty(),
+                            onHeaders = { tag, name -> dao.headers(id, tag, name) },
+                        ) { bytes, total ->
+                            checkpoint()
+                            val now = SystemClock.elapsedRealtime()
+                            if (now >= updateAt || bytes == total) {
+                                dao.progress(id, bytes, total)
+                                notices.notify(
+                                    21,
+                                    notification(
+                                        job.title,
+                                        "Downloading · ${android.text.format.Formatter.formatShortFileSize(this,bytes)}",
+                                    ),
+                                )
+                                updateAt = now + 500
+                            }
                         }
                     }
                 when (result) {
@@ -279,19 +282,21 @@ class TransferService : Service() {
                 notices.notify(21, notification(initial.title, "Extracting"))
                 val archive =
                     if (split) {
-                        val combined = File(File(root, "joined").apply { mkdirs() }, inspected)
-                        combined.outputStream().use { out ->
-                            for (f in inputs) f.inputStream().use { input ->
-                                val buf = ByteArray(131072)
-                                while (true) {
-                                    checkpoint()
-                                    val n = input.read(buf)
-                                    if (n < 0) break
-                                    out.write(buf, 0, n)
+                        timedPhase(id, "join") {
+                            val combined = File(File(root, "joined").apply { mkdirs() }, inspected)
+                            combined.outputStream().use { out ->
+                                for (f in inputs) f.inputStream().use { input ->
+                                    val buf = ByteArray(131072)
+                                    while (true) {
+                                        checkpoint()
+                                        val n = input.read(buf)
+                                        if (n < 0) break
+                                        out.write(buf, 0, n)
+                                    }
                                 }
                             }
+                            combined
                         }
-                        combined
                     } else {
                         check(inputs.size == 1) {
                             "Keep this multipart set together using Save archive."
@@ -300,15 +305,17 @@ class TransferService : Service() {
                     }
                 val out = File(root, "extracted")
                 out.deleteRecursively()
-                ArchiveReader.unpack(
-                    archive,
-                    out,
-                    min(
-                        64L * 1024 * 1024 * 1024,
-                        (root.usableSpace - 32L * 1024 * 1024).coerceAtLeast(0),
-                    ),
-                    ::checkpoint,
-                )
+                timedPhase(id, "extract") {
+                    ArchiveReader.unpack(
+                        archive,
+                        out,
+                        min(
+                            64L * 1024 * 1024 * 1024,
+                            (root.usableSpace - 32L * 1024 * 1024).coerceAtLeast(0),
+                        ),
+                        ::checkpoint,
+                    )
+                }
                 deliver =
                     out.walkTopDown()
                         .filter { it.isFile }
@@ -318,7 +325,9 @@ class TransferService : Service() {
             change(id) { it.copy(stage = Stage.PUBLISH) }
             publishing = true
             notices.notify(21, notification(initial.title, "Saving to console folder"))
-            publisher.publish(initial.folder, deliver, initial.container, ::checkpoint)
+            timedPhase(id, "publish") {
+                publisher.publish(initial.folder, deliver, initial.container, ::checkpoint)
+            }
             change(id) {
                 it.copy(
                     stage = Stage.READY,
@@ -364,6 +373,18 @@ class TransferService : Service() {
             if (canceled) cancel(initial)
         } finally {
             app.activeTransfer.compareAndSet(active, null)
+        }
+    }
+
+    private inline fun <T> timedPhase(id: Long, phase: String, action: () -> T): T {
+        val start = SystemClock.elapsedRealtime()
+        try {
+            return action()
+        } finally {
+            Log.i(
+                "AndroidKinTransfer",
+                "job=$id $phase elapsedMs=${SystemClock.elapsedRealtime() - start}",
+            )
         }
     }
 

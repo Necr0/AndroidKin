@@ -9,6 +9,9 @@ import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.logging.Logger
+import javax.net.ssl.SSLException
+import kotlin.system.measureNanoTime
 import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -239,10 +242,17 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
         }
     }
 
-    private class PendingRange(val bounds: ContentRange, val staged: File, val call: Call) {
+    private class PendingRange(val bounds: ContentRange, val staged: File, val request: Request) {
         var complete = false
+        @Volatile var call: Call? = null
         // Read after the workers have stopped, when pausing may keep an incomplete range.
         @Volatile var reusable = false
+    }
+
+    private enum class RangeResult {
+        COMPLETE,
+        RETRY,
+        FALLBACK,
     }
 
     private fun downloadParallel(
@@ -258,10 +268,24 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
         val workers = Executors.newFixedThreadPool(PARALLEL_RANGES)
         val completed = ExecutorCompletionService<PendingRange?>(workers)
         val pending = ArrayDeque<PendingRange>()
+        val stopped = AtomicBoolean()
         var offset = start
         var next = start
         var inFlight = 0
         var interrupted = false
+        var syncedOffset = start
+        var appendNanos = 0L
+        var syncNanos = 0L
+        fun append(range: PendingRange) {
+            appendNanos += measureNanoTime { appendRange(file, range) }
+        }
+        fun syncIfNeeded() {
+            val length = file.length()
+            if (length > syncedOffset) {
+                syncNanos += measureNanoTime { FileOutputStream(file, true).use { it.fd.sync() } }
+                syncedOffset = length
+            }
+        }
         try {
             while (offset < total) {
                 checkCanceled()
@@ -273,30 +297,28 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
                     val rangeRequest = request.newBuilder()
                     setRange(rangeRequest, request.url, bounds.first, bounds.last, validator)
                     val range =
-                        PendingRange(
-                            bounds,
-                            File(staging, next.toString()),
-                            client.newCall(rangeRequest.build()),
-                        )
+                        PendingRange(bounds, File(staging, next.toString()), rangeRequest.build())
                     pending.addLast(range)
-                    completed.submit { if (stageRange(range, validator)) range else null }
+                    completed.submit { downloadRange(range, validator, stopped) }
                     inFlight++
                     next = end
                 }
 
-                val finished = completed.poll(250, TimeUnit.MILLISECONDS)
-                checkCanceled()
-                if (finished != null) {
-                    val range = finished.get() ?: return offset
-                    inFlight--
-                    range.complete = true
+                val ready = pending.firstOrNull()
+                if (ready?.complete == true) {
                     // Out-of-order bytes stay separate so the main file is always a resumable
                     // prefix.
-                    while (pending.firstOrNull()?.complete == true) {
-                        checkCanceled()
-                        val ready = pending.removeFirst()
-                        appendRange(file, ready)
-                        offset = ready.bounds.last + 1
+                    append(ready)
+                    pending.removeFirst()
+                    offset = ready.bounds.last + 1
+                    if (offset - syncedOffset >= SYNC_INTERVAL_BYTES) syncIfNeeded()
+                } else {
+                    val finished = completed.poll(250, TimeUnit.MILLISECONDS)
+                    checkCanceled()
+                    if (finished != null) {
+                        val range = finished.get() ?: break
+                        inFlight--
+                        range.complete = true
                     }
                 }
                 progress(offset + pending.sumOf { it.staged.length() }, total)
@@ -306,13 +328,19 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
             interrupted = true
             throw e
         } finally {
-            pending.forEach { it.call.cancel() }
+            stopped.set(true)
+            pending.forEach { it.call?.cancel() }
             workers.shutdown()
             try {
-                while (!workers.awaitTermination(1, TimeUnit.SECONDS)) {
-                    // OkHttp calls have been canceled. Wait for staging files to close.
+                var cleanupInterruption: InterruptedException? = null
+                while (!workers.isTerminated) {
+                    try {
+                        workers.awaitTermination(1, TimeUnit.SECONDS)
+                    } catch (e: InterruptedException) {
+                        cleanupInterruption = e
+                    }
                 }
-                if (interrupted || canceled.get()) {
+                if (interrupted || cleanupInterruption != null || canceled.get()) {
                     // Keep the received prefix up to the first gap, even in an unfinished chunk.
                     try {
                         for (range in pending) {
@@ -322,14 +350,27 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
                                     range.staged.length() == 0L
                             )
                                 break
-                            appendRange(file, range)
+                            append(range)
                         }
                     } catch (_: IOException) {
                         // The file still contains the bytes that were successfully appended.
                     }
+                    try {
+                        syncIfNeeded()
+                    } catch (_: IOException) {
+                        // Pause can still resume from the available prefix.
+                    }
+                } else {
+                    syncIfNeeded()
                 }
+                cleanupInterruption?.let { throw it }
             } finally {
                 staging.deleteRecursively()
+                transferLog.info(
+                    "parallel workers=$PARALLEL_RANGES chunkBytes=$CHUNK_BYTES " +
+                        "appendMs=${TimeUnit.NANOSECONDS.toMillis(appendNanos)} " +
+                        "syncMs=${TimeUnit.NANOSECONDS.toMillis(syncNanos)}"
+                )
             }
         }
     }
@@ -337,15 +378,34 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
     private fun appendRange(file: File, range: PendingRange) {
         FileOutputStream(file, true).use { output ->
             range.staged.inputStream().use { it.copyTo(output, 128 * 1024) }
-            output.fd.sync()
         }
         range.staged.delete()
     }
 
-    private fun stageRange(range: PendingRange, validator: String): Boolean {
-        track(range.call)
+    private fun downloadRange(
+        range: PendingRange,
+        validator: String,
+        stopped: AtomicBoolean,
+    ): PendingRange? {
+        repeat(RANGE_ATTEMPTS) {
+            val call = client.newCall(range.request)
+            range.call = call
+            // Publish the call before checking the batch flag so cleanup can cancel a retry.
+            if (stopped.get() || canceled.get()) return null
+            when (stageRange(range, validator, call)) {
+                RangeResult.COMPLETE -> return range
+                RangeResult.RETRY -> Unit
+                RangeResult.FALLBACK -> return null
+            }
+        }
+        return null
+    }
+
+    private fun stageRange(range: PendingRange, validator: String, call: Call): RangeResult {
+        track(call)
         try {
-            range.call.execute().use { response ->
+            val response = readFromHost { call.execute() }
+            response.use {
                 val bounds = range.bounds
                 if (
                     response.code != 206 ||
@@ -354,33 +414,38 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
                         !hasIdentityEncoding(response) ||
                         isHostPage(response, null, "", partial = true)
                 )
-                    return false
-                val body = response.body ?: return false
+                    return RangeResult.FALLBACK
+                val body = response.body ?: return RangeResult.FALLBACK
                 val length = bounds.last - bounds.first + 1
                 val advertised = body.contentLength()
-                if (advertised >= 0 && advertised != length) return false
-                range.reusable = advertised == length
+                if (advertised >= 0 && advertised != length) return RangeResult.FALLBACK
                 val buffer = ByteArray(128 * 1024)
                 var remaining = length
                 val input = body.byteStream()
                 range.staged.outputStream().use { output ->
+                    range.reusable = advertised == length
                     while (remaining > 0) {
-                        if (canceled.get()) return false
-                        val count =
+                        if (call.isCanceled()) return RangeResult.FALLBACK
+                        val count = readFromHost {
                             input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-                        if (count < 0) return false
+                        }
+                        if (count < 0) return RangeResult.RETRY
                         output.write(buffer, 0, count)
                         remaining -= count
                     }
-                    val complete = input.read() == -1
+                    val complete = readFromHost { input.read() } == -1
                     range.reusable = complete
-                    return complete
+                    return if (complete) RangeResult.COMPLETE else RangeResult.FALLBACK
                 }
             }
+        } catch (failure: ReadFailure) {
+            return if (call.isCanceled() || failure.cause is SSLException) RangeResult.FALLBACK
+            else RangeResult.RETRY
         } catch (_: IOException) {
-            return false
+            return RangeResult.FALLBACK
         } finally {
-            activeCalls.remove(range.call)
+            activeCalls.remove(call)
+            range.call = null
         }
     }
 
@@ -493,10 +558,13 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
         tag.length >= 2 && tag.startsWith('"') && tag.endsWith('"')
 
     companion object {
-        private const val CHUNK_BYTES = 32L * 1024 * 1024
+        private const val CHUNK_BYTES = 8L * 1024 * 1024
+        private const val SYNC_INTERVAL_BYTES = 32L * 1024 * 1024
         private const val PARALLEL_START_BYTES = 128L * 1024
-        private const val PARALLEL_RANGES = 3
-        private const val BUFFERED_RANGES = PARALLEL_RANGES + 1
+        private const val PARALLEL_RANGES = 6
+        private const val BUFFERED_RANGES = PARALLEL_RANGES * 2
+        private const val RANGE_ATTEMPTS = 3
+        private val transferLog = Logger.getLogger("AndroidKinTransfer")
         private val ovhStorageHost =
             Regex("""(?:[a-z0-9.-]+\.)?s3\.[a-z0-9-]+\.io\.cloud\.ovh\.net""")
         private val signingParameters =

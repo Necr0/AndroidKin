@@ -263,7 +263,7 @@ class TransferTest {
 
     @Test
     fun largeDownloadRequestsTheRemainingChunk() {
-        val chunk = 32 * 1024 * 1024
+        val chunk = 8 * 1024 * 1024
         val total = chunk + 4
         MockWebServer().use { server ->
             server.enqueue(
@@ -305,7 +305,7 @@ class TransferTest {
 
     @Test
     fun largeRangesOverlapAndAreAppendedInByteOrder() {
-        val chunk = 32 * 1024 * 1024
+        val chunk = 8 * 1024 * 1024
         val prefixSize = 128 * 1024
         val tailStart = prefixSize + chunk
         val total = tailStart + 3
@@ -386,8 +386,76 @@ class TransferTest {
     }
 
     @Test
+    fun droppedParallelRangeRetriesWithoutDownloadingItsSiblingAgain() {
+        val chunk = 8 * 1024 * 1024
+        val total = chunk + 9
+        val tailStarted = CountDownLatch(1)
+        val firstAttempts = AtomicInteger()
+        val tailAttempts = AtomicInteger()
+        val http =
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val request = chain.request()
+                    val response =
+                        when (request.header("Range")) {
+                            "bytes=3-${chunk + 2}" ->
+                                reply(request, 206, "def", "Content-Range" to "bytes 3-5/$total")
+                            "bytes=6-${chunk + 5}" -> {
+                                if (firstAttempts.incrementAndGet() == 1) {
+                                    assertTrue(tailStarted.await(5, TimeUnit.SECONDS))
+                                    throw java.net.SocketTimeoutException(
+                                        "Range connection dropped"
+                                    )
+                                }
+                                reply(
+                                        request,
+                                        206,
+                                        "",
+                                        "Content-Range" to "bytes 6-${chunk + 5}/$total",
+                                    )
+                                    .newBuilder()
+                                    .body(ByteArray(chunk) { 'x'.code.toByte() }.toResponseBody())
+                                    .build()
+                            }
+                            "bytes=${chunk + 6}-${total - 1}" -> {
+                                tailAttempts.incrementAndGet()
+                                tailStarted.countDown()
+                                reply(
+                                    request,
+                                    206,
+                                    "end",
+                                    "Content-Range" to "bytes ${chunk + 6}-${total - 1}/$total",
+                                )
+                            }
+                            else -> error("Unexpected range")
+                        }
+                    response.newBuilder().header("ETag", "\"same\"").build()
+                }
+                .build()
+        val file = File.createTempFile("kin", ".partial")
+        try {
+            file.writeText("abc")
+            val url = "https://example.test/file.iso"
+            assertEquals(
+                Fetch.Saved("file.iso"),
+                TransferClient(http).fetch(url, file, validator = "$url\n\"same\""),
+            )
+            assertEquals(2, firstAttempts.get())
+            assertEquals(1, tailAttempts.get())
+            assertEquals(total.toLong(), file.length())
+            RandomAccessFile(file, "r").use {
+                it.seek(chunk.toLong() + 5)
+                assertEquals('x'.code, it.read())
+                assertEquals("end", ByteArray(3).also(it::readFully).decodeToString())
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
     fun rejectedParallelRangeRetriesThroughTheSingleStreamPath() {
-        val chunk = 32 * 1024 * 1024
+        val chunk = 8 * 1024 * 1024
         val total = chunk + 9
         val firstRangeRequests = AtomicInteger()
         MockWebServer().use { server ->
@@ -443,7 +511,7 @@ class TransferTest {
 
     @Test
     fun cancelKeepsBytesAlreadyReceivedFromTheFirstParallelRange() {
-        val chunk = 32 * 1024 * 1024
+        val chunk = 8 * 1024 * 1024
         val total = chunk + 9
         val rangesStarted = CountDownLatch(2)
         val resume = Executors.newSingleThreadExecutor()
@@ -506,9 +574,14 @@ class TransferTest {
 
     @Test
     fun parallelSlotIsReusedWhileAnEarlierRangeIsStillWaiting() {
-        val chunk = 32 * 1024 * 1024
-        val total = 3 * chunk + 9
-        val fourthStarted = CountDownLatch(1)
+        val chunk = 8 * 1024 * 1024
+        val total = 6 * chunk + 9
+        val seventhStarted = CountDownLatch(1)
+        val blockedRanges =
+            (0 until 6)
+                .filter { it != 1 }
+                .map { index -> "bytes=${index * chunk + 6}-${(index + 1) * chunk + 5}" }
+                .toSet()
         val transferWorker = Executors.newSingleThreadExecutor()
         MockWebServer().use { server ->
             server.dispatcher =
@@ -521,8 +594,7 @@ class TransferTest {
                                 response
                                     .addHeader("Content-Range", "bytes 3-5/$total")
                                     .setBody("def")
-                            "bytes=6-${chunk + 5}",
-                            "bytes=${2 * chunk + 6}-${3 * chunk + 5}" ->
+                            in blockedRanges ->
                                 MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
                             "bytes=${chunk + 6}-${2 * chunk + 5}" ->
                                 response
@@ -531,8 +603,8 @@ class TransferTest {
                                         "bytes ${chunk + 6}-${2 * chunk + 5}/$total",
                                     )
                                     .setBody(Buffer().write(ByteArray(chunk)))
-                            "bytes=${3 * chunk + 6}-${total - 1}" -> {
-                                fourthStarted.countDown()
+                            "bytes=${6 * chunk + 6}-${total - 1}" -> {
+                                seventhStarted.countDown()
                                 MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
                             }
                             else -> MockResponse().setResponseCode(400)
@@ -553,7 +625,7 @@ class TransferTest {
                     }
                 assertTrue(
                     "A finished connection must be reused before the earliest range finishes",
-                    fourthStarted.await(5, TimeUnit.SECONDS),
+                    seventhStarted.await(5, TimeUnit.SECONDS),
                 )
                 client.cancel()
                 transfer.get(5, TimeUnit.SECONDS)
@@ -674,7 +746,7 @@ class TransferTest {
                 f.writeText("old")
                 TransferClient(OkHttpClient(), allowHttp = true)
                     .fetch(u, f, validator = u + "\n\"same\"")
-                assertEquals("bytes=3-33554434", server.takeRequest().getHeader("Range"))
+                assertEquals("bytes=3-8388610", server.takeRequest().getHeader("Range"))
                 assertNull(server.takeRequest().getHeader("Range"))
                 assertEquals("new", f.readText())
             } finally {
