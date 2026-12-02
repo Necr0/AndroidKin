@@ -13,9 +13,9 @@ class JourneyRunner : AndroidJUnitRunner() {
         super.newApplication(cl, JourneyApp::class.java.name, context)
 }
 
-// Substitute catalog records only. File hosting, WebView, SAF and the foreground
-// downloader all use the same Android implementations as the installed app.
+// Substitute catalog and release records while retaining real Android download handoff.
 class JourneyApp : KinApp() {
+    @Volatile var latestReleaseVersion = BuildConfig.VERSION_NAME
     val transferStarted = java.util.concurrent.CountDownLatch(1)
     val allowTransfer = java.util.concurrent.CountDownLatch(1)
     val resumedTransferStarted = java.util.concurrent.CountDownLatch(1)
@@ -23,6 +23,20 @@ class JourneyApp : KinApp() {
     override val http by lazy {
         OkHttpClient.Builder()
             .addInterceptor { chain ->
+                if (chain.request().url.host == "api.github.com") {
+                    val version = latestReleaseVersion
+                    val fixture =
+                        """{"tag_name":"v$version","published_at":"2026-12-02T10:00:00Z",
+                        "body":"Updater test notes","assets":[{"name":"AndroidKin-$version.apk","state":"uploaded",
+                        "browser_download_url":"https://github.com/Necr0/AndroidKin/releases/download/v$version/AndroidKin-$version.apk"}]}"""
+                    return@addInterceptor Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(fixture.toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
                 if (chain.request().url.host == "codeload.github.com") {
                     if (transferStarted.count > 0) {
                         transferStarted.countDown()

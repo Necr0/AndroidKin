@@ -1,13 +1,16 @@
 package dev.androidkin
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.*
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -20,13 +23,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import dev.androidkin.catalog.*
 import dev.androidkin.queue.*
 import dev.androidkin.queue.Job
 import dev.androidkin.storage.ExtractionPolicy
 import dev.androidkin.transfer.TransferClient
 import dev.androidkin.ui.*
+import dev.androidkin.update.ReleaseCatalog
+import dev.androidkin.update.UpdateViewModel
 import kotlinx.coroutines.*
 
 private data class Menu(val title: String, val choices: List<String>, val pick: (Int) -> Unit)
@@ -36,6 +42,13 @@ private data class Browser(val url: String, val job: Job? = null)
 class MainActivity : ComponentActivity() {
     private val app
         get() = application as KinApp
+
+    private val updates by
+        viewModels<UpdateViewModel> {
+            viewModelFactory {
+                initializer { UpdateViewModel(ReleaseCatalog(app.http), BuildConfig.VERSION_NAME) }
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -78,11 +91,19 @@ class MainActivity : ComponentActivity() {
         var browser by remember { mutableStateOf<Browser?>(null) }
         val jobs by app.jobs.observe().collectAsState(initial = emptyList())
         val folders by app.jobs.folders().collectAsState(initial = emptyList())
+        val releaseState by updates.state.collectAsState()
         val scope = rememberCoroutineScope()
         val grid = rememberLazyGridState()
         val listingUrl = app.catalog.listingUrl(query, filter, pageNumber)
         fun toast(text: String) {
             Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+        }
+        fun openGitHub(url: String) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            } catch (_: ActivityNotFoundException) {
+                toast("No browser is available to open GitHub.")
+            }
         }
         fun write(kick: Boolean = false, block: () -> Unit) {
             scope.launch {
@@ -421,22 +442,22 @@ class MainActivity : ComponentActivity() {
                             .verticalScroll(rememberScrollState())
                             .padding(6.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
                             "AndroidKin",
-                            fontSize = 14.sp,
+                            style = MaterialTheme.typography.labelLarge,
                             color = mint,
-                            modifier = Modifier.padding(vertical = 12.dp),
+                            modifier = Modifier.padding(vertical = 4.dp),
                         )
-                        for (t in listOf("Browse", "Queue", "Folders")) {
+                        for (t in listOf("Browse", "Queue", "Folders", "About")) {
                             Surface(
                                 onClick = { tab = t },
                                 shape = MaterialTheme.shapes.medium,
                                 color = if (tab == t) mint else panel,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Box(Modifier.height(46.dp), contentAlignment = Alignment.Center) {
+                                Box(Modifier.height(48.dp), contentAlignment = Alignment.Center) {
                                     Text(t, color = if (tab == t) ink else Color.White)
                                 }
                             }
@@ -496,6 +517,13 @@ class MainActivity : ComponentActivity() {
                                 )
                             else CircularProgressIndicator(Modifier.padding(20.dp))
                         "Queue" -> QueueScreen(jobs, ::action)
+                        "About" ->
+                            AboutScreen(
+                                BuildConfig.VERSION_NAME,
+                                releaseState,
+                                updates::check,
+                                ::openGitHub,
+                            )
                         else ->
                             FoldersScreen(
                                 folders,
@@ -566,6 +594,14 @@ class MainActivity : ComponentActivity() {
                     },
                     dismissButton = { TextButton(onClick = { rename = null }) { Text("Back") } },
                 )
+            }
+            if (browser == null && menu == null && rename == null) {
+                releaseState.prompt?.let { release ->
+                    UpdatePrompt(release, updates::dismissPrompt) { link ->
+                        updates.dismissPrompt()
+                        openGitHub(link)
+                    }
+                }
             }
         }
     }
