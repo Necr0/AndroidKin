@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.webkit.CookieManager
 import androidx.documentfile.provider.DocumentFile
 import dev.androidkin.*
+import dev.androidkin.catalog.Mirror
 import dev.androidkin.catalog.Release
 import dev.androidkin.queue.*
 import dev.androidkin.storage.*
@@ -176,6 +177,8 @@ class TransferService : Service() {
                         cookie = { CookieManager.getInstance().getCookie(it) },
                         referer = job.referer,
                         suggestedName = job.filename,
+                        expectedTotal = job.total,
+                        refreshFrom = host.takeIf { Mirror(it).viking }.orEmpty(),
                         onHeaders = { tag, name -> dao.headers(id, tag, name) },
                     ) { bytes, total ->
                         checkpoint()

@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -43,14 +44,18 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
         cookie: (String) -> String? = { null },
         referer: String = "",
         suggestedName: String = "",
+        expectedTotal: Long = -1,
+        refreshFrom: String = "",
         onHeaders: (String, String) -> Unit = { _, _ -> },
         progress: (Long, Long) -> Unit = { _, _ -> },
     ): Fetch {
         var current = url.toHttpUrl()
-        var savedUrl = validator.substringBefore('\n', "")
+        val renewal = refreshFrom.toHttpUrlOrNull()?.takeIf { it.isHttps }
+        var savedUrl = validator.substringBefore('\n', "").toHttpUrlOrNull()
         var savedTag = validator.substringAfter('\n', "")
-        var offset = file.length().takeIf { savedTag.isNotBlank() } ?: 0L
-        var knownTotal = -1L
+        var offset = file.length().takeIf { savedUrl != null && savedTag.isNotBlank() } ?: 0L
+        var knownTotal = if (offset > 0) expectedTotal else -1L
+        var lastRenewalOffset = -1L
         var name = suggestedName
         var split = true
         var parallel = true
@@ -69,11 +74,15 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
             if (userAgent.isNotBlank()) request.header("User-Agent", userAgent)
             val ref = runCatching { referer.toHttpUrl() }.getOrNull()
             if (ref != null && sameOrigin(ref, current)) request.header("Referer", referer)
-            val wantsRange = offset > 0 && current.toString() == savedUrl
+            val wantsRange =
+                offset > 0 &&
+                    savedUrl?.let {
+                        current == it || (isStrongTag(savedTag) && sameSignedObject(it, current))
+                    } == true
             val availableEnd = if (knownTotal > offset) knownTotal - 1 else Long.MAX_VALUE
             val lastByte = offset + minOf(CHUNK_BYTES - 1, availableEnd - offset)
             if (wantsRange) {
-                request.header("Range", "bytes=$offset-$lastByte").header("If-Range", savedTag)
+                setRange(request, current, offset, lastByte, savedTag)
             }
             val outgoing = request.build()
             val call = client.newCall(outgoing)
@@ -91,9 +100,26 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
                                 ?: error("Invalid host redirect.")
                         return@use
                     }
-                    if (response.code == 404 || response.code == 410) return Fetch.Gone
-                    if (response.code == 403 || response.code == 401)
-                        return Fetch.Browser(current.toString())
+                    when (response.code) {
+                        401,
+                        403,
+                        404,
+                        410 -> {
+                            if (
+                                renewal != null &&
+                                    current != renewal &&
+                                    isSignedObject(current) &&
+                                    offset > lastRenewalOffset
+                            ) {
+                                lastRenewalOffset = offset
+                                current = renewal
+                                redirects = 0
+                                return@use
+                            }
+                            if (response.code == 404 || response.code == 410) return Fetch.Gone
+                            return Fetch.Browser(current.toString())
+                        }
+                    }
                     val partial = response.code == 206
                     val range =
                         if (partial) contentRange(response.header("Content-Range")) else null
@@ -102,7 +128,8 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
                         throw IOException("Host returned an unexpected partial file.")
                     if (
                         wantsRange &&
-                            (response.code == 416 ||
+                            (response.code == 412 ||
+                                response.code == 416 ||
                                 (partial &&
                                     (range == null ||
                                         range.first != offset ||
@@ -154,7 +181,7 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
                         return@use
                     }
                     FileOutputStream(file, partial).use { output ->
-                        savedUrl = current.toString()
+                        savedUrl = current
                         savedTag = tag
                         knownTotal = total
                         onHeaders(if (tag.isEmpty()) "" else "$savedUrl\n$tag", name)
@@ -214,6 +241,8 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
 
     private class PendingRange(val bounds: ContentRange, val staged: File, val call: Call) {
         var complete = false
+        // Read after the workers have stopped, when pausing may keep an incomplete range.
+        @Volatile var reusable = false
     }
 
     private fun downloadParallel(
@@ -231,26 +260,27 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
         val pending = ArrayDeque<PendingRange>()
         var offset = start
         var next = start
+        var inFlight = 0
+        var interrupted = false
         try {
             while (offset < total) {
                 checkCanceled()
-                while (pending.size < PARALLEL_RANGES && next < total) {
+                while (
+                    inFlight < PARALLEL_RANGES && pending.size < BUFFERED_RANGES && next < total
+                ) {
                     val end = next + minOf(CHUNK_BYTES, total - next)
                     val bounds = ContentRange(next, end - 1, total)
-                    val rangeRequest =
-                        request
-                            .newBuilder()
-                            .header("Range", "bytes=${bounds.first}-${bounds.last}")
-                            .header("If-Range", validator)
-                            .build()
+                    val rangeRequest = request.newBuilder()
+                    setRange(rangeRequest, request.url, bounds.first, bounds.last, validator)
                     val range =
                         PendingRange(
                             bounds,
                             File(staging, next.toString()),
-                            client.newCall(rangeRequest),
+                            client.newCall(rangeRequest.build()),
                         )
                     pending.addLast(range)
                     completed.submit { if (stageRange(range, validator)) range else null }
+                    inFlight++
                     next = end
                 }
 
@@ -258,23 +288,23 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
                 checkCanceled()
                 if (finished != null) {
                     val range = finished.get() ?: return offset
+                    inFlight--
                     range.complete = true
                     // Out-of-order bytes stay separate so the main file is always a resumable
                     // prefix.
                     while (pending.firstOrNull()?.complete == true) {
                         checkCanceled()
                         val ready = pending.removeFirst()
-                        FileOutputStream(file, true).use { output ->
-                            ready.staged.inputStream().use { it.copyTo(output, 128 * 1024) }
-                            output.fd.sync()
-                        }
+                        appendRange(file, ready)
                         offset = ready.bounds.last + 1
-                        ready.staged.delete()
                     }
                 }
                 progress(offset + pending.sumOf { it.staged.length() }, total)
             }
             return offset
+        } catch (e: InterruptedException) {
+            interrupted = true
+            throw e
         } finally {
             pending.forEach { it.call.cancel() }
             workers.shutdown()
@@ -282,10 +312,34 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
                 while (!workers.awaitTermination(1, TimeUnit.SECONDS)) {
                     // OkHttp calls have been canceled. Wait for staging files to close.
                 }
+                if (interrupted || canceled.get()) {
+                    // Keep the received prefix up to the first gap, even in an unfinished chunk.
+                    try {
+                        for (range in pending) {
+                            if (
+                                !range.reusable ||
+                                    range.bounds.first != file.length() ||
+                                    range.staged.length() == 0L
+                            )
+                                break
+                            appendRange(file, range)
+                        }
+                    } catch (_: IOException) {
+                        // The file still contains the bytes that were successfully appended.
+                    }
+                }
             } finally {
                 staging.deleteRecursively()
             }
         }
+    }
+
+    private fun appendRange(file: File, range: PendingRange) {
+        FileOutputStream(file, true).use { output ->
+            range.staged.inputStream().use { it.copyTo(output, 128 * 1024) }
+            output.fd.sync()
+        }
+        range.staged.delete()
     }
 
     private fun stageRange(range: PendingRange, validator: String): Boolean {
@@ -305,6 +359,7 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
                 val length = bounds.last - bounds.first + 1
                 val advertised = body.contentLength()
                 if (advertised >= 0 && advertised != length) return false
+                range.reusable = advertised == length
                 val buffer = ByteArray(128 * 1024)
                 var remaining = length
                 val input = body.byteStream()
@@ -317,7 +372,9 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
                         output.write(buffer, 0, count)
                         remaining -= count
                     }
-                    return input.read() == -1
+                    val complete = input.read() == -1
+                    range.reusable = complete
+                    return complete
                 }
             }
         } catch (_: IOException) {
@@ -361,6 +418,38 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
     private fun sameOrigin(a: HttpUrl, b: HttpUrl) =
         a.scheme == b.scheme && a.host == b.host && a.port == b.port
 
+    private fun isSignedObject(url: HttpUrl) =
+        url.isHttps &&
+            ovhStorageHost.matches(url.host) &&
+            url.queryParameter("X-Amz-Algorithm") == "AWS4-HMAC-SHA256" &&
+            url.queryParameter("X-Amz-Credential")?.endsWith("/s3/aws4_request") == true &&
+            !url.queryParameter("X-Amz-Signature").isNullOrEmpty()
+
+    private fun sameSignedObject(previous: HttpUrl, current: HttpUrl): Boolean {
+        if (!isSignedObject(previous) || !isSignedObject(current)) return false
+        // Keep the bucket, object path and all query parameters that can select a representation.
+        fun objectUrl(url: HttpUrl) =
+            url.newBuilder()
+                .apply {
+                    signingParameters.forEach(::removeAllQueryParameters)
+                    fragment(null)
+                }
+                .build()
+        return objectUrl(previous) == objectUrl(current)
+    }
+
+    private fun setRange(
+        request: Request.Builder,
+        url: HttpUrl,
+        first: Long,
+        last: Long,
+        validator: String,
+    ) {
+        val condition =
+            if (isSignedObject(url) && isStrongTag(validator)) "If-Match" else "If-Range"
+        request.header("Range", "bytes=$first-$last").header(condition, validator)
+    }
+
     private fun isHostPage(
         response: Response,
         disposition: String?,
@@ -386,7 +475,7 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
 
     private fun responseValidator(response: Response, previous: String?): String {
         val etag = response.header("ETag").orEmpty()
-        val strongTag = etag.length >= 2 && etag.startsWith('"') && etag.endsWith('"')
+        val strongTag = isStrongTag(etag)
         if (previous?.startsWith('"') == true || (previous == null && strongTag)) {
             return etag.takeIf { strongTag }.orEmpty()
         }
@@ -400,10 +489,27 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
             .orEmpty()
     }
 
+    private fun isStrongTag(tag: String) =
+        tag.length >= 2 && tag.startsWith('"') && tag.endsWith('"')
+
     companion object {
         private const val CHUNK_BYTES = 32L * 1024 * 1024
         private const val PARALLEL_START_BYTES = 128L * 1024
         private const val PARALLEL_RANGES = 3
+        private const val BUFFERED_RANGES = PARALLEL_RANGES + 1
+        private val ovhStorageHost =
+            Regex("""(?:[a-z0-9.-]+\.)?s3\.[a-z0-9-]+\.io\.cloud\.ovh\.net""")
+        private val signingParameters =
+            setOf(
+                "X-Amz-Algorithm",
+                "X-Amz-Credential",
+                "X-Amz-Date",
+                "X-Amz-Expires",
+                "X-Amz-SignedHeaders",
+                "X-Amz-Signature",
+                "X-Amz-Security-Token",
+                "X-Amz-Content-Sha256",
+            )
         private val contentRangePattern = Regex("""bytes (\d+)-(\d+)/(\d+)""")
         private val fileExtensions =
             setOf(

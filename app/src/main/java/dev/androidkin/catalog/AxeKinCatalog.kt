@@ -27,7 +27,7 @@ data class Mirror(val url: String) {
         get() = url.toHttpUrl().host.removePrefix("www.")
 
     val viking
-        get() = host in setOf("vikingfile.com", "vik1ngfile.site")
+        get() = host in setOf("vikingfile.com", "vik1ngfile.site", "vik1ngf1le.online")
 }
 
 data class Part(val label: String, val mirrors: List<Mirror>)

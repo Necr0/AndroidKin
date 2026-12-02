@@ -8,12 +8,38 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.*
 import okio.Buffer
 import org.junit.Assert.*
 import org.junit.Test
 
 class TransferTest {
+    private val vikingLanding = "https://vikingfile.com/f/sample"
+
+    private fun signedObject(signature: String, version: String = "one") =
+        "https://bucket.s3.bhs.io.cloud.ovh.net/file.iso?versionId=$version" +
+            "&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=demo/20261202/bhs/s3/aws4_request" +
+            "&X-Amz-Signature=$signature"
+
+    private fun reply(
+        request: Request,
+        code: Int,
+        body: String = "",
+        vararg headers: Pair<String, String>,
+    ): Response =
+        Response.Builder()
+            .request(request)
+            .protocol(Protocol.HTTP_1_1)
+            .code(code)
+            .message("Test response")
+            .body(body.toResponseBody())
+            .apply { headers.forEach { (key, value) -> header(key, value) } }
+            .build()
+
     private fun runTransfer(
         vararg responses: MockResponse,
         check: (TransferClient, String, File) -> Unit,
@@ -79,6 +105,125 @@ class TransferTest {
         runTransfer(MockResponse().setResponseCode(410)) { c, u, f ->
             assertTrue(c.fetch(u, f) is Fetch.Gone)
         }
+
+    @Test
+    fun renewedVikingSignatureResumesTheSameObject() {
+        val old = signedObject("old")
+        val refreshed = signedObject("fresh")
+        val requests = mutableListOf<Request>()
+        val http =
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val request = chain.request()
+                    requests += request
+                    when (request.url.toString()) {
+                        vikingLanding -> reply(request, 302, "", "Location" to refreshed)
+                        refreshed ->
+                            if (request.header("Range") == null)
+                                reply(request, 200, "abcdef", "ETag" to "\"same\"")
+                            else
+                                reply(
+                                    request,
+                                    206,
+                                    "def",
+                                    "ETag" to "\"same\"",
+                                    "Content-Range" to "bytes 3-5/6",
+                                )
+                        else -> reply(request, 404)
+                    }
+                }
+                .build()
+        val file = File.createTempFile("kin", ".partial")
+        try {
+            file.writeText("abc")
+            assertEquals(
+                Fetch.Saved("file.iso"),
+                TransferClient(http).fetch(vikingLanding, file, validator = "$old\n\"same\""),
+            )
+            assertNull(requests.first().header("Range"))
+            assertTrue(requests.last().header("Range").orEmpty().startsWith("bytes=3-"))
+            assertEquals("\"same\"", requests.last().header("If-Match"))
+            assertEquals("abcdef", file.readText())
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun expiredVikingUrlRenewsThroughItsPublicPage() {
+        val old = signedObject("old")
+        val refreshed = signedObject("fresh")
+        val requests = mutableListOf<Request>()
+        val http =
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val request = chain.request()
+                    requests += request
+                    when (request.url.toString()) {
+                        old -> reply(request, 403)
+                        vikingLanding -> reply(request, 302, "", "Location" to refreshed)
+                        refreshed ->
+                            reply(
+                                request,
+                                206,
+                                "def",
+                                "ETag" to "\"same\"",
+                                "Content-Range" to "bytes 3-5/6",
+                            )
+                        else -> reply(request, 404)
+                    }
+                }
+                .build()
+        val file = File.createTempFile("kin", ".partial")
+        try {
+            file.writeText("abc")
+            assertEquals(
+                Fetch.Saved("file.iso"),
+                TransferClient(http)
+                    .fetch(
+                        old,
+                        file,
+                        validator = "$old\n\"same\"",
+                        expectedTotal = 6,
+                        refreshFrom = vikingLanding,
+                    ),
+            )
+            assertEquals(listOf(old, vikingLanding, refreshed), requests.map { it.url.toString() })
+            assertEquals("bytes=3-5", requests.last().header("Range"))
+            assertEquals("abcdef", file.readText())
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun renewedVikingUrlWithDifferentVersionRestartsSafely() {
+        val old = signedObject("old")
+        val differentVersion = signedObject("fresh", version = "two")
+        val http =
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val request = chain.request()
+                    check(request.header("Range") == null)
+                    when (request.url.toString()) {
+                        vikingLanding -> reply(request, 302, "", "Location" to differentVersion)
+                        differentVersion -> reply(request, 200, "new", "ETag" to "\"same\"")
+                        else -> reply(request, 404)
+                    }
+                }
+                .build()
+        val file = File.createTempFile("kin", ".partial")
+        try {
+            file.writeText("old")
+            assertEquals(
+                Fetch.Saved("file.iso"),
+                TransferClient(http).fetch(vikingLanding, file, validator = "$old\n\"same\""),
+            )
+            assertEquals("new", file.readText())
+        } finally {
+            file.delete()
+        }
+    }
 
     @Test
     fun confirmedRangeResumesOnlyAtSameUrl() =
@@ -297,7 +442,7 @@ class TransferTest {
     }
 
     @Test
-    fun cancelStopsAllParallelCallsAndKeepsTheCommittedPrefix() {
+    fun cancelKeepsBytesAlreadyReceivedFromTheFirstParallelRange() {
         val chunk = 32 * 1024 * 1024
         val total = chunk + 9
         val rangesStarted = CountDownLatch(2)
@@ -313,7 +458,15 @@ class TransferTest {
                                     .addHeader("ETag", "\"same\"")
                                     .addHeader("Content-Range", "bytes 3-5/$total")
                                     .setBody("def")
-                            "bytes=6-${chunk + 5}",
+                            "bytes=6-${chunk + 5}" -> {
+                                rangesStarted.countDown()
+                                MockResponse()
+                                    .setResponseCode(206)
+                                    .addHeader("ETag", "\"same\"")
+                                    .addHeader("Content-Range", "bytes 6-${chunk + 5}/$total")
+                                    .setBody(Buffer().write(ByteArray(chunk)))
+                                    .throttleBody(64 * 1024, 1, TimeUnit.SECONDS)
+                            }
                             "bytes=${chunk + 6}-${total - 1}" -> {
                                 rangesStarted.countDown()
                                 MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
@@ -330,17 +483,84 @@ class TransferTest {
                 val transfer =
                     resume.submit {
                         assertThrows(InterruptedException::class.java) {
-                            client.fetch(url, file, validator = "$url\n\"same\"")
+                            client.fetch(url, file, validator = "$url\n\"same\"") { bytes, _ ->
+                                if (bytes > 6 && rangesStarted.count == 0L) client.cancel()
+                            }
                         }
                     }
                 assertTrue(rangesStarted.await(5, TimeUnit.SECONDS))
-                client.cancel()
                 transfer.get(5, TimeUnit.SECONDS)
-                assertEquals("abcdef", file.readText())
+                assertTrue(
+                    "The partial range should survive pause",
+                    file.length() in 7 until (6L + chunk),
+                )
+                assertEquals("abcdef", file.inputStream().use { it.readNBytes(6).decodeToString() })
                 assertFalse(File(file.parentFile, "${file.name}.ranges").exists())
             } finally {
                 client.cancel()
                 resume.shutdownNow()
+                file.delete()
+            }
+        }
+    }
+
+    @Test
+    fun parallelSlotIsReusedWhileAnEarlierRangeIsStillWaiting() {
+        val chunk = 32 * 1024 * 1024
+        val total = 3 * chunk + 9
+        val fourthStarted = CountDownLatch(1)
+        val transferWorker = Executors.newSingleThreadExecutor()
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val response =
+                            MockResponse().setResponseCode(206).addHeader("ETag", "\"same\"")
+                        return when (request.getHeader("Range")) {
+                            "bytes=3-${chunk + 2}" ->
+                                response
+                                    .addHeader("Content-Range", "bytes 3-5/$total")
+                                    .setBody("def")
+                            "bytes=6-${chunk + 5}",
+                            "bytes=${2 * chunk + 6}-${3 * chunk + 5}" ->
+                                MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+                            "bytes=${chunk + 6}-${2 * chunk + 5}" ->
+                                response
+                                    .addHeader(
+                                        "Content-Range",
+                                        "bytes ${chunk + 6}-${2 * chunk + 5}/$total",
+                                    )
+                                    .setBody(Buffer().write(ByteArray(chunk)))
+                            "bytes=${3 * chunk + 6}-${total - 1}" -> {
+                                fourthStarted.countDown()
+                                MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+                            }
+                            else -> MockResponse().setResponseCode(400)
+                        }
+                    }
+                }
+            server.start()
+            val file = File.createTempFile("kin", ".partial")
+            val client = TransferClient(OkHttpClient(), allowHttp = true)
+            try {
+                file.writeText("abc")
+                val url = server.url("/file.iso").toString()
+                val transfer =
+                    transferWorker.submit {
+                        assertThrows(InterruptedException::class.java) {
+                            client.fetch(url, file, validator = "$url\n\"same\"")
+                        }
+                    }
+                assertTrue(
+                    "A finished connection must be reused before the earliest range finishes",
+                    fourthStarted.await(5, TimeUnit.SECONDS),
+                )
+                client.cancel()
+                transfer.get(5, TimeUnit.SECONDS)
+                assertEquals("abcdef", file.readText())
+            } finally {
+                client.cancel()
+                transferWorker.shutdownNow()
                 file.delete()
             }
         }
