@@ -39,10 +39,8 @@ fun HostBrowser(
     }
     Column(Modifier.fillMaxSize()) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextButton(onClick = onClose) { Text("Close browser") }
-            TextButton(onClick = { web?.goBack() }, enabled = web?.canGoBack() == true) {
-                Text("Back")
-            }
+            KinButton("Close browser", onClose)
+            KinButton("Back", { web?.goBack() }, enabled = web?.canGoBack() == true)
             Text(location.toHttpUrlOrNull()?.host.orEmpty(), Modifier.padding(12.dp), color = muted)
         }
         if (issue.isNotBlank()) Text(issue, Modifier.padding(8.dp))

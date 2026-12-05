@@ -8,6 +8,8 @@ Download the APK from [Releases](https://github.com/Necr0/AndroidKin/releases). 
 
 ## Use
 
+Use the D-pad to move focus, A to select, B to go back, and L1/R1 to switch tabs. You can also tap any control.
+
 Search by title or filter by console. Open a game and tap **Download**. AndroidKin prefers VikingFile and offers other mirrors for the selected base game when needed. If a host needs interaction, open it from **Queue**. AndroidKin takes over when the host provides a transferable file.
 
 The queue handles one transfer at a time and stages files in internal storage before saving them to the destination. Automatic extraction preserves playable files and can unpack ZIP, 7z and supported RAR archives. Use **Keep archive** for a console whose emulator reads compressed games directly.

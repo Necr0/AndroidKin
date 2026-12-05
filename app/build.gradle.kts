@@ -11,8 +11,8 @@ android {
         applicationId = "dev.androidkin"
         minSdk = 29
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.3.1"
+        versionCode = 6
+        versionName = "0.4.0"
         testInstrumentationRunner = "dev.androidkin.JourneyRunner"
     }
     buildFeatures {

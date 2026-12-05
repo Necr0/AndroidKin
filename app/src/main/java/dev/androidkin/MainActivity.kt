@@ -6,22 +6,22 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
@@ -50,10 +50,41 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+    private var stepDestination: ((Int) -> Unit)? = null
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        val step = stepDestination ?: return super.onKeyDown(keyCode, event)
+        val direction =
+            when (keyCode) {
+                KeyEvent.KEYCODE_BUTTON_L1 -> -1
+                KeyEvent.KEYCODE_BUTTON_R1 -> 1
+                else -> return super.onKeyDown(keyCode, event)
+            }
+        if (event.repeatCount == 0) step(direction)
+        return true
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (
+            stepDestination != null &&
+                (keyCode == KeyEvent.KEYCODE_BUTTON_L1 || keyCode == KeyEvent.KEYCODE_BUTTON_R1)
+        )
+            return true
+        return super.onKeyUp(keyCode, event)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
+        androidx.core.view.WindowInsetsControllerCompat(window, window.decorView).apply {
+            systemBarsBehavior =
+                androidx.core.view.WindowInsetsControllerCompat
+                    .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        }
         setContent {
             MaterialTheme(
+                typography = catalogType,
                 colorScheme =
                     darkColorScheme(
                         primary = mint,
@@ -61,9 +92,14 @@ class MainActivity : ComponentActivity() {
                         surface = ink,
                         background = ink,
                         surfaceVariant = panel,
-                        onSurface = Color(0xffeff5f5),
+                        onSurfaceVariant = paper,
+                        outlineVariant = line,
+                        secondaryContainer = panel,
+                        onSurface = paper,
+                        onBackground = paper,
+                        outline = line,
                         secondary = mint,
-                    )
+                    ),
             ) {
                 Surface(Modifier.fillMaxSize()) { AndroidKin() }
             }
@@ -79,6 +115,7 @@ class MainActivity : ComponentActivity() {
         var filter by rememberSaveable { mutableStateOf<String?>(null) }
         var pageNumber by rememberSaveable { mutableIntStateOf(1) }
         var selected by rememberSaveable { mutableStateOf<String?>(null) }
+        var returnToGame by rememberSaveable { mutableStateOf<String?>(null) }
         var page by remember { mutableStateOf<CatalogPage?>(null) }
         var consoles by remember { mutableStateOf(emptyList<Console>()) }
         var info by remember { mutableStateOf<GameDetails?>(null) }
@@ -360,6 +397,17 @@ class MainActivity : ComponentActivity() {
                 "Other hosts" -> mirrors(job)
             }
         }
+        val shellActive =
+            browser == null && menu == null && rename == null && releaseState.prompt == null
+        DisposableEffect(shellActive) {
+            if (shellActive)
+                stepDestination = { delta ->
+                    tab =
+                        destinations[
+                            Math.floorMod(destinations.indexOf(tab) + delta, destinations.size)]
+                }
+            onDispose { stepDestination = null }
+        }
         BackHandler(enabled = browser == null && (tab != "Browse" || selected != null)) {
             if (tab != "Browse") tab = "Browse" else selected = null
         }
@@ -434,123 +482,109 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             else
-                Row(Modifier.fillMaxSize()) {
-                    Column(
-                        Modifier.fillMaxHeight()
-                            .width(94.dp)
-                            .background(Color(0xff151e27))
-                            .verticalScroll(rememberScrollState())
-                            .padding(6.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            "AndroidKin",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = mint,
-                            modifier = Modifier.padding(vertical = 4.dp),
-                        )
-                        for (t in listOf("Browse", "Queue", "Folders", "About")) {
-                            Surface(
-                                onClick = { tab = t },
-                                shape = MaterialTheme.shapes.medium,
-                                color = if (tab == t) mint else panel,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Box(Modifier.height(48.dp), contentAlignment = Alignment.Center) {
-                                    Text(t, color = if (tab == t) ink else Color.White)
-                                }
-                            }
-                        }
-                    }
-                    when (tab) {
-                        "Browse" ->
-                            if (selected == null)
-                                Browse(
-                                    query,
+                Column(Modifier.fillMaxSize()) {
+                    ConsoleNavigation(tab) { tab = it }
+                    val arrival = remember(tab) { Animatable(.80f) }
+                    LaunchedEffect(arrival) { arrival.animateTo(1f, tween(110)) }
+                    Box(Modifier.fillMaxSize().graphicsLayer { alpha = arrival.value }) {
+                        when (tab) {
+                            "Browse" ->
+                                if (selected == null)
+                                    Browse(
+                                        query,
+                                        {
+                                            query = it
+                                            pageNumber = 1
+                                            scope.launch { grid.scrollToItem(0) }
+                                        },
+                                        consoles.find { it.slug == filter }?.name ?: "All consoles",
+                                        {
+                                            menu =
+                                                Menu(
+                                                    "Browse by console",
+                                                    listOf("All consoles") +
+                                                        consoles.map { it.name },
+                                                ) {
+                                                    filter = consoles.getOrNull(it - 1)?.slug
+                                                    pageNumber = 1
+                                                    scope.launch { grid.scrollToItem(0) }
+                                                }
+                                        },
+                                        page,
+                                        pageNumber,
+                                        {
+                                            pageNumber = it
+                                            scope.launch { grid.scrollToItem(0) }
+                                        },
+                                        loading,
+                                        listingError,
+                                        { retryList++ },
+                                        { browser = Browser(listingUrl) },
+                                        grid,
+                                        returnToGame,
+                                        { returnToGame = null },
+                                        {
+                                            returnToGame = it.url
+                                            selected = it.url
+                                        },
+                                    )
+                                else if (info != null)
+                                    Detail(info!!, { selected = null }) {
+                                        val d = info!!
+                                        if (d.releases.size == 1)
+                                            consoleRelease(d.game, d.releases.first())
+                                        else
+                                            menu =
+                                                Menu(
+                                                    "Choose base game",
+                                                    d.releases.map { it.label },
+                                                ) {
+                                                    consoleRelease(d.game, d.releases[it])
+                                                }
+                                    }
+                                else if (detailError != null)
+                                    Message(
+                                        detailError!!,
+                                        { retryDetail++ },
+                                        { browser = Browser(selected!!) },
+                                    )
+                                else CircularProgressIndicator(Modifier.padding(20.dp))
+                            "Queue" -> QueueScreen(jobs, ::action)
+                            "About" ->
+                                AboutScreen(
+                                    BuildConfig.VERSION_NAME,
+                                    releaseState,
+                                    updates::check,
+                                    ::openGitHub,
+                                )
+                            else ->
+                                FoldersScreen(
+                                    folders,
                                     {
-                                        query = it
-                                        pageNumber = 1
-                                        scope.launch { grid.scrollToItem(0) }
+                                        if (consoles.isEmpty())
+                                            toast("Load the catalog to see available consoles.")
+                                        else
+                                            menu =
+                                                Menu("Choose console", consoles.map { it.name }) {
+                                                    pick(consoles[it])
+                                                }
                                     },
-                                    consoles.find { it.slug == filter }?.name ?: "All consoles",
-                                    {
+                                    { pick(Console(it.slug, it.name)) },
+                                    { f ->
                                         menu =
                                             Menu(
-                                                "Browse by console",
-                                                listOf("All consoles") + consoles.map { it.name },
-                                            ) {
-                                                filter = consoles.getOrNull(it - 1)?.slug
-                                                pageNumber = 1
-                                                scope.launch { grid.scrollToItem(0) }
+                                                "Extraction for " + f.name,
+                                                ExtractionPolicy.choices,
+                                            ) { i ->
+                                                write {
+                                                    app.jobs.save(
+                                                        f.copy(policy = ExtractionPolicy.choices[i])
+                                                    )
+                                                }
                                             }
                                     },
-                                    page,
-                                    pageNumber,
-                                    {
-                                        pageNumber = it
-                                        scope.launch { grid.scrollToItem(0) }
-                                    },
-                                    loading,
-                                    listingError,
-                                    { retryList++ },
-                                    { browser = Browser(listingUrl) },
-                                    grid,
-                                    { selected = it.url },
                                 )
-                            else if (info != null)
-                                Detail(info!!, { selected = null }) {
-                                    val d = info!!
-                                    if (d.releases.size == 1)
-                                        consoleRelease(d.game, d.releases.first())
-                                    else
-                                        menu =
-                                            Menu("Choose base game", d.releases.map { it.label }) {
-                                                consoleRelease(d.game, d.releases[it])
-                                            }
-                                }
-                            else if (detailError != null)
-                                Message(
-                                    detailError!!,
-                                    { retryDetail++ },
-                                    { browser = Browser(selected!!) },
-                                )
-                            else CircularProgressIndicator(Modifier.padding(20.dp))
-                        "Queue" -> QueueScreen(jobs, ::action)
-                        "About" ->
-                            AboutScreen(
-                                BuildConfig.VERSION_NAME,
-                                releaseState,
-                                updates::check,
-                                ::openGitHub,
-                            )
-                        else ->
-                            FoldersScreen(
-                                folders,
-                                {
-                                    if (consoles.isEmpty())
-                                        toast("Load the catalog to see available consoles.")
-                                    else
-                                        menu =
-                                            Menu("Choose console", consoles.map { it.name }) {
-                                                pick(consoles[it])
-                                            }
-                                },
-                                { pick(Console(it.slug, it.name)) },
-                                { f ->
-                                    menu =
-                                        Menu(
-                                            "Extraction for " + f.name,
-                                            ExtractionPolicy.choices,
-                                        ) { i ->
-                                            write {
-                                                app.jobs.save(
-                                                    f.copy(policy = ExtractionPolicy.choices[i])
-                                                )
-                                            }
-                                        }
-                                },
-                            )
+                        }
                     }
                 }
             menu?.let { m ->
@@ -566,34 +600,24 @@ class MainActivity : ComponentActivity() {
                             TransferClient.filename(null, job.title, "Game") + " (" + job.id + ")"
                         )
                     }
-                AlertDialog(
-                    onDismissRequest = { rename = null },
-                    title = { Text("Save in new folder") },
-                    text = {
-                        OutlinedTextField(
-                            name,
-                            { name = it },
-                            singleLine = true,
-                            label = { Text("Folder name") },
-                        )
-                    },
-                    confirmButton = {
-                        TextButton(
-                            enabled =
-                                name.isNotBlank() &&
-                                    name == TransferClient.filename(null, name, ""),
-                            onClick = {
+                ConsoleDialog("Save in new folder", { rename = null }) {
+                    FolderNameField(name) { name = it }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        KinButton(
+                            "Save",
+                            {
                                 edit(job) {
                                     it.copy(container = name, stage = Stage.QUEUED, message = "")
                                 }
                                 rename = null
                             },
-                        ) {
-                            Text("Save")
-                        }
-                    },
-                    dismissButton = { TextButton(onClick = { rename = null }) { Text("Back") } },
-                )
+                            primary = true,
+                            enabled =
+                                name.isNotBlank() && name == TransferClient.filename(null, name, ""),
+                        )
+                        KinButton("Back", { rename = null })
+                    }
+                }
             }
             if (browser == null && menu == null && rename == null) {
                 releaseState.prompt?.let { release ->

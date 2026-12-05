@@ -1,6 +1,7 @@
 package dev.androidkin
 
 import android.content.Intent
+import android.os.Build
 import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -15,9 +16,20 @@ class JourneyTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val device = UiDevice.getInstance(instrumentation)
 
+    private fun waitForNode(selector: BySelector, timeout: Long): UiObject2? =
+        device.wait(
+            Condition<UiDevice, UiObject2?> { ui ->
+                // Queue updates can replace a Compose virtual node while UiAutomation caches its
+                // old ID.
+                if (Build.VERSION.SDK_INT >= 34) instrumentation.uiAutomation.clearCache()
+                ui.findObject(selector)
+            },
+            timeout,
+        )
+
     private fun tap(text: String) {
-        val node = device.wait(Until.findObject(By.text(text)), 15000)
-        assertNotNull("Missing button or label: $text", node)
+        val node =
+            waitForNode(By.text(text), 15000) ?: throw AssertionError("Missing control: $text")
         node.click()
     }
 
@@ -63,7 +75,10 @@ class JourneyTest {
         )
         try {
             tap("Pause")
-            assertTrue(device.wait(Until.hasObject(By.textStartsWith("Pausing")), 5000))
+            assertNotNull(
+                "Pause request is visible",
+                waitForNode(By.textStartsWith("Pausing"), 5000),
+            )
         } finally {
             app.allowTransfer.countDown()
         }

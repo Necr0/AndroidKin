@@ -42,7 +42,7 @@ internal fun AboutScreen(
 
 @Composable
 private fun AppInfo(installedVersion: String, openLink: (String) -> Unit, modifier: Modifier) {
-    Surface(modifier, shape = MaterialTheme.shapes.large, color = panel) {
+    Surface(modifier, shape = edge, color = panel) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Image(
@@ -62,10 +62,8 @@ private fun AppInfo(installedVersion: String, openLink: (String) -> Unit, modifi
             )
             HorizontalDivider(Modifier.padding(top = 4.dp))
             Text("Developer", style = MaterialTheme.typography.labelLarge)
-            TextButton(onClick = { openLink(ReleaseCatalog.DEVELOPER_URL) }) {
-                Text("Necr0 on GitHub")
-            }
-            TextButton(onClick = { openLink(ReleaseCatalog.PROJECT_URL) }) { Text("Source code") }
+            KinButton("Necr0 on GitHub", { openLink(ReleaseCatalog.DEVELOPER_URL) })
+            KinButton("Source code", { openLink(ReleaseCatalog.PROJECT_URL) })
         }
     }
 }
@@ -78,12 +76,14 @@ private fun ReleaseInfo(
     openLink: (String) -> Unit,
     modifier: Modifier,
 ) {
-    Surface(modifier, shape = MaterialTheme.shapes.large, color = panel) {
+    Surface(modifier, shape = edge, color = panel) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Updates", style = MaterialTheme.typography.titleLarge)
-            OutlinedButton(onClick = check, enabled = !state.checking) {
-                Text(if (state.checking) "Checking for updates…" else "Check for updates")
-            }
+            KinButton(
+                if (state.checking) "Checking for updates…" else "Check for updates",
+                check,
+                enabled = !state.checking,
+            )
             if (state.checking) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (state.failed) Text("Couldn’t check GitHub. Try again.", color = muted)
             state.latest?.let { latest ->
@@ -99,7 +99,7 @@ private fun ReleaseInfo(
                     )
                 }
                 if (newer && latest.apkUrl != null) {
-                    Button(onClick = { openLink(latest.apkUrl) }) { Text("Download update") }
+                    KinButton("Download update", { openLink(latest.apkUrl) }, primary = true)
                 } else if (!newer && !state.failed) {
                     Text("No update available", color = mint)
                 }
@@ -109,9 +109,7 @@ private fun ReleaseInfo(
                     latest.notes.ifBlank { "This release has no notes." },
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                TextButton(onClick = { openLink(latest.pageUrl) }) {
-                    Text("View release on GitHub")
-                }
+                KinButton("View release on GitHub", { openLink(latest.pageUrl) })
             }
         }
     }
@@ -119,22 +117,19 @@ private fun ReleaseInfo(
 
 @Composable
 internal fun UpdatePrompt(release: GitHubRelease, dismiss: () -> Unit, openLink: (String) -> Unit) {
-    AlertDialog(
-        onDismissRequest = dismiss,
-        title = { Text("Update available") },
-        text = {
-            Text(
-                "AndroidKin v${release.version} is available on GitHub." +
-                    if (release.apkUrl != null)
-                        " Download the APK, then open it to install the update."
-                    else ""
+    ConsoleDialog("Update available", dismiss) {
+        Text(
+            "AndroidKin v${release.version} is available on GitHub." +
+                if (release.apkUrl != null) " Download the APK, then open it to install the update."
+                else ""
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            KinButton(
+                if (release.apkUrl == null) "View release" else "Download update",
+                { openLink(release.apkUrl ?: release.pageUrl) },
+                primary = true,
             )
-        },
-        confirmButton = {
-            TextButton(onClick = { openLink(release.apkUrl ?: release.pageUrl) }) {
-                Text(if (release.apkUrl == null) "View release" else "Download update")
-            }
-        },
-        dismissButton = { TextButton(onClick = dismiss) { Text("Later") } },
-    )
+            KinButton("Later", dismiss)
+        }
+    }
 }
