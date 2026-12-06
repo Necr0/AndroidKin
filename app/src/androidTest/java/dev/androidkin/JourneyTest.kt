@@ -127,6 +127,52 @@ class JourneyTest {
             },
         )
         verifyInterruptedPublish(app, root, f.uri)
+
+        val finished = app.jobs.list().single()
+        val paused =
+            app.jobs.enqueue(
+                finished.copy(
+                    id = 0,
+                    key = "paused-fixture",
+                    title = "Paused sample",
+                    stage = Stage.PAUSED,
+                )
+            )
+        val canceled =
+            app.jobs.enqueue(
+                finished.copy(
+                    id = 0,
+                    key = "canceled-fixture",
+                    title = "Canceled sample",
+                    stage = Stage.CANCELED,
+                )
+            )
+        app.startActivity(
+            Intent(app, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        tap("Queue")
+        tap("Clear history")
+        tap("Keep history")
+        assertNotNull("Dismissal keeps downloaded history", app.jobs.get(finished.id))
+        tap("Clear history")
+        tap("Clear")
+        assertTrue(
+            "Completed and canceled records are removed",
+            device.wait(
+                Condition<UiDevice, Boolean> {
+                    app.jobs.get(finished.id) == null && app.jobs.get(canceled) == null
+                },
+                5000,
+            ),
+        )
+        assertTrue(device.wait(Until.gone(By.text("Clear history")), 5000))
+        assertEquals(Stage.PAUSED, app.jobs.get(paused)?.stage)
+        assertEquals(
+            "Hello World!",
+            app.contentResolver.openInputStream(readme.uri)!!.bufferedReader().use {
+                it.readText().trim()
+            },
+        )
     }
 
     private fun verifyInterruptedPublish(

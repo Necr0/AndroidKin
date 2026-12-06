@@ -65,11 +65,11 @@ class TransferService : Service() {
             try {
                 if (!recovered) {
                     dao.recover()
-                    // A process may exit after committing Ready but before freeing its staged
-                    // bytes.
+                    // A completed job can be cleared before its staged bytes are freed.
                     for (dir in File(filesDir, "staging").listFiles().orEmpty()) {
                         val id = dir.name.toLongOrNull() ?: continue
-                        if (dao.get(id)?.stage in setOf(Stage.READY, Stage.CANCELED)) {
+                        val stage = dao.get(id)?.stage
+                        if (stage == null || Stage.isHistory(stage)) {
                             dir.deleteRecursively()
                         }
                     }

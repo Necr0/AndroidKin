@@ -433,6 +433,7 @@ class MainActivity : ComponentActivity() {
                 }
         }
         var rename by remember { mutableStateOf<Job?>(null) }
+        var confirmClearHistory by rememberSaveable { mutableStateOf(false) }
         fun action(job: Job, label: String) {
             when (label) {
                 "Pause",
@@ -486,7 +487,11 @@ class MainActivity : ComponentActivity() {
             }
         }
         val shellActive =
-            browser == null && menu == null && rename == null && releaseState.prompt == null
+            browser == null &&
+                menu == null &&
+                rename == null &&
+                !confirmClearHistory &&
+                releaseState.prompt == null
         DisposableEffect(shellActive) {
             if (shellActive)
                 stepDestination = { delta ->
@@ -637,7 +642,7 @@ class MainActivity : ComponentActivity() {
                                         { browser = Browser(selected!!) },
                                     )
                                 else CircularProgressIndicator(Modifier.padding(20.dp))
-                            "Queue" -> QueueScreen(jobs, ::action)
+                            "Queue" -> QueueScreen(jobs, ::action) { confirmClearHistory = true }
                             "About" ->
                                 AboutScreen(
                                     BuildConfig.VERSION_NAME,
@@ -709,7 +714,13 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            if (browser == null && menu == null && rename == null) {
+            if (confirmClearHistory) {
+                ClearHistoryDialog({ confirmClearHistory = false }) {
+                    confirmClearHistory = false
+                    write { app.jobs.clearHistory() }
+                }
+            }
+            if (browser == null && menu == null && rename == null && !confirmClearHistory) {
                 releaseState.prompt?.let { release ->
                     UpdatePrompt(release, updates::dismissPrompt) {
                         if (release.apkUrl == null) {

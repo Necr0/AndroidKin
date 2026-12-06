@@ -13,7 +13,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.unit.dp
 import dev.androidkin.queue.*
 import kotlinx.coroutines.delay
@@ -22,19 +26,12 @@ fun folderName(uri: String) =
     runCatching { DocumentsContract.getTreeDocumentId(Uri.parse(uri)) }.getOrDefault(uri)
 
 @Composable
-fun QueueScreen(rows: List<Job>, action: (Job, String) -> Unit) {
+fun QueueScreen(rows: List<Job>, action: (Job, String) -> Unit, clearHistory: () -> Unit) {
     val activeStages = setOf(Stage.ACTIVE, Stage.PAUSING, Stage.UNPACK, Stage.PUBLISH)
-    val active = rows.filter { it.stage in activeStages }
-    val upcoming = rows.filter { it.stage == Stage.QUEUED }
-    val completed =
-        rows.filter { it.stage == Stage.READY || it.stage == Stage.CANCELED }.asReversed()
-    val waiting =
-        rows.filter {
-            it.stage !in activeStages &&
-                it.stage != Stage.QUEUED &&
-                it.stage != Stage.READY &&
-                it.stage != Stage.CANCELED
-        }
+    val (history, pending) = rows.partition { Stage.isHistory(it.stage) }
+    val active = pending.filter { it.stage in activeStages }
+    val upcoming = pending.filter { it.stage == Stage.QUEUED }
+    val waiting = pending.filter { it.stage !in activeStages && it.stage != Stage.QUEUED }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 10.dp)) {
         Row(
@@ -60,7 +57,9 @@ fun QueueScreen(rows: List<Job>, action: (Job, String) -> Unit) {
                 transferSection("In progress", active, action, featured = true)
                 transferSection("Up next", upcoming, action)
                 transferSection("Waiting", waiting, action)
-                transferSection("History", completed, action)
+                transferSection("History", history.asReversed(), action) {
+                    KinButton("Clear history", clearHistory)
+                }
             }
         }
     }
@@ -71,19 +70,35 @@ private fun LazyListScope.transferSection(
     jobs: List<Job>,
     action: (Job, String) -> Unit,
     featured: Boolean = false,
+    headerAction: (@Composable () -> Unit)? = null,
 ) {
     if (jobs.isEmpty()) return
     item(key = label) {
         Row(
             Modifier.fillMaxWidth().padding(top = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(label, style = MaterialTheme.typography.titleMedium)
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
             Meta(jobs.size.toString())
+            headerAction?.invoke()
         }
     }
     items(jobs, key = { it.id }) { JobRow(it, featured, action) }
+}
+
+@Composable
+internal fun ClearHistoryDialog(dismiss: () -> Unit, clear: () -> Unit) {
+    ConsoleDialog("Clear download history?", dismiss) {
+        val keep = remember { FocusRequester() }
+        val input = LocalInputModeManager.current
+        Text("Remove the queue records for completed and canceled downloads.")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            KinButton("Keep history", dismiss, Modifier.focusRequester(keep))
+            KinButton("Clear", clear)
+        }
+        LaunchedEffect(Unit) { if (input.inputMode == InputMode.Keyboard) keep.requestFocus() }
+    }
 }
 
 @Composable

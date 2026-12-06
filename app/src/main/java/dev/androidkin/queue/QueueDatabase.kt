@@ -19,6 +19,8 @@ object Stage {
     const val CANCEL = "Cancel requested"
     const val CANCELED = "Canceled"
     const val READY = "Ready"
+
+    fun isHistory(stage: String): Boolean = stage == READY || stage == CANCELED
 }
 
 @Entity(tableName = "jobs", indices = [Index(value = ["key"], unique = true)])
@@ -69,6 +71,9 @@ abstract class Jobs {
     @Insert(onConflict = OnConflictStrategy.IGNORE) abstract fun insert(job: Job): Long
 
     @Update abstract fun update(job: Job)
+
+    @Query("DELETE FROM jobs WHERE stage IN ('${Stage.READY}', '${Stage.CANCELED}')")
+    abstract fun clearHistory()
 
     @Query("UPDATE jobs SET stage=:state, message=:msg WHERE id=:id")
     abstract fun stage(id: Long, state: String, msg: String)
