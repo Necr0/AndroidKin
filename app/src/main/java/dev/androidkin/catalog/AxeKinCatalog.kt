@@ -1,7 +1,9 @@
 package dev.androidkin.catalog
 
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -87,10 +89,10 @@ internal fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
 
 private fun JSONObject.string(key: String) = if (isNull(key)) "" else optString(key).trim()
 
-class AxeKinCatalog(
-    private val http: OkHttpClient,
-    val base: String = "https://upload.axekin.com",
-) {
+internal class CatalogVerificationRequired :
+    IOException("AxeKin needs browser verification. Open the catalog session to continue.")
+
+class AxeKinCatalog(private val http: OkHttpClient, val base: String = SITE_URL) {
     fun listingUrl(query: String, console: String?, page: Int) =
         base
             .toHttpUrl()
@@ -110,12 +112,30 @@ class AxeKinCatalog(
                 .newCall(Request.Builder().url(url).header("Accept", "text/html").build())
                 .execute()
                 .use {
+                    val html = it.body?.string().orEmpty()
+                    if (
+                        html.contains("anubis_challenge") &&
+                            Jsoup.parse(html).selectFirst("script#anubis_challenge") != null
+                    ) {
+                        throw CatalogVerificationRequired()
+                    }
                     check(it.isSuccessful) { "AxeKin returned HTTP ${it.code}." }
-                    it.body?.string() ?: error("AxeKin returned an empty page.")
+                    check(html.isNotBlank()) { "AxeKin returned an empty page." }
+                    html
                 }
         }
 
     companion object {
+        private const val SITE_HOST = "www.axekin.com"
+        private const val OLD_SITE_HOST = "upload.axekin.com"
+        internal const val SITE_URL = "https://$SITE_HOST"
+        private const val OLD_SITE_URL = "https://$OLD_SITE_HOST"
+
+        // Existing queue rows use the original catalog URL as part of their stored identity.
+        internal fun queueIdentity(url: String): String =
+            if (url.startsWith("$SITE_URL/games/")) OLD_SITE_URL + url.removePrefix(SITE_URL)
+            else url
+
         private fun props(html: String): JSONObject {
             val payload = Jsoup.parse(html).selectFirst("script[data-page=app]")?.data()
             require(!payload.isNullOrBlank()) { "AxeKin’s catalog data could not be read." }
@@ -125,7 +145,24 @@ class AxeKinCatalog(
         private fun consoles(array: JSONArray) =
             array.objects().map { Console(it.getString("slug"), it.getString("name")) }
 
-        private fun game(obj: JSONObject, base: String, assets: String): Game {
+        private fun artworkUrl(path: String, assets: HttpUrl): String? {
+            val image =
+                path
+                    .trim()
+                    .takeIf(String::isNotEmpty)
+                    ?.let { assets.resolve(it) }
+                    ?.takeIf { it.isHttps } ?: return null
+            // AxeKin's payload still advertises this old host for its /uploads/ images.
+            return if (
+                image.host == OLD_SITE_HOST &&
+                    image.port == 443 &&
+                    image.encodedPath.startsWith("/uploads/")
+            ) {
+                image.newBuilder().host(SITE_HOST).build().toString()
+            } else image.toString()
+        }
+
+        private fun game(obj: JSONObject, base: String, assets: HttpUrl): Game {
             val id = obj.string("titleId").ifBlank { obj.getString("slug") }
             val url =
                 base
@@ -136,10 +173,7 @@ class AxeKinCatalog(
                     .addPathSegment(id)
                     .build()
                     .toString()
-            val cover =
-                obj.string("coverImage").takeIf(String::isNotBlank)?.let {
-                    assets.toHttpUrl().resolve(it)?.toString()
-                }
+            val cover = artworkUrl(obj.string("coverImage"), assets)
             return Game(
                 obj.getString("title"),
                 url,
@@ -153,7 +187,7 @@ class AxeKinCatalog(
             val p = props(html)
             val listing = p.getJSONObject("games")
             val meta = listing.getJSONObject("meta")
-            val assets = p.string("uploadBaseUrl").ifBlank { url }
+            val assets = p.string("uploadBaseUrl").toHttpUrlOrNull() ?: url.toHttpUrl()
             return CatalogPage(
                 listing.getJSONArray("data").objects().map { game(it, url, assets) },
                 consoles(p.getJSONArray("platforms")),
@@ -234,16 +268,11 @@ class AxeKinCatalog(
                                         .ifBlank { shot.string("path") }
                                 else -> ""
                             }
-                        path
-                            .trim()
-                            .takeIf(String::isNotEmpty)
-                            ?.let { assets.resolve(it) }
-                            ?.takeIf { it.isHttps }
-                            ?.toString()
+                        artworkUrl(path, assets)
                     }
                     .distinct()
             return GameDetails(
-                game(obj, url, assets.toString()),
+                game(obj, url, assets),
                 Jsoup.parse(obj.string("description")).text(),
                 releases,
                 screenshots,

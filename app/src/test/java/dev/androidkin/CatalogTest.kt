@@ -1,14 +1,84 @@
 package dev.androidkin
 
 import dev.androidkin.catalog.*
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.*
 import org.junit.Test
 
 class CatalogTest {
-    private val source = "https://upload.axekin.com/games/test"
+    private val source = "https://www.axekin.com/games/test"
 
     private fun page(props: String) =
         """<script type="application/json" data-page="app">{"props":$props}</script>"""
+
+    @Test
+    fun usesTheCurrentCatalogAndPreservesLegacyQueueIdentity() {
+        val catalog = AxeKinCatalog(OkHttpClient())
+        assertEquals(
+            "https://www.axekin.com/games?page=2&search=Demo&platform=psp",
+            catalog.listingUrl("Demo", "psp", 2),
+        )
+        val legacy = "https://upload.axekin.com/games/test"
+        assertEquals(legacy, AxeKinCatalog.queueIdentity(source))
+        assertEquals(legacy, AxeKinCatalog.queueIdentity(legacy))
+    }
+
+    @Test
+    fun recognizesTheBrowserChallengeInBothSuccessfulAndForbiddenResponses() {
+        for (code in listOf(200, 403)) {
+            val client =
+                OkHttpClient.Builder()
+                    .addInterceptor { chain ->
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(code)
+                            .message("Test")
+                            .body(
+                                """<script type="application/json" id="anubis_challenge">{}</script>"""
+                                    .toResponseBody()
+                            )
+                            .build()
+                    }
+                    .build()
+            assertThrows(CatalogVerificationRequired::class.java) {
+                runBlocking { AxeKinCatalog(client).load(source) }
+            }
+        }
+    }
+
+    @Test
+    fun usesCurrentArtworkHostForLegacyCoverAndScreenshotPaths() {
+        val metadata = """"uploadBaseUrl":"https://upload.axekin.com""""
+        val game =
+            """{"title":"Demo","slug":"demo","platforms":[],
+            "coverImage":"/uploads/games/cover.webp", "downloadLinks":[],
+            "screenshots":[{"url":"https://upload.axekin.com/uploads/games/shot.webp"},
+                           {"url":"https://images.example.com/shot.webp"}]}"""
+        val listing =
+            AxeKinCatalog.parsePage(
+                page(
+                    """{$metadata,"platforms":[],"games":{"data":[$game],
+                "meta":{"currentPage":1,"lastPage":1}}}"""
+                ),
+                "https://www.axekin.com/games?page=1",
+            )
+        val detail = AxeKinCatalog.parseDetail(page("""{$metadata,"game":$game}"""), source)
+        val cover = "https://www.axekin.com/uploads/games/cover.webp"
+        assertEquals(cover, listing.games.single().cover)
+        assertEquals(cover, detail.game.cover)
+        assertEquals(
+            listOf(
+                "https://www.axekin.com/uploads/games/shot.webp",
+                "https://images.example.com/shot.webp",
+            ),
+            detail.screenshots,
+        )
+    }
 
     @Test
     fun releaseBoundaries() {

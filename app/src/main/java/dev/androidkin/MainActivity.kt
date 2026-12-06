@@ -135,6 +135,7 @@ class MainActivity : ComponentActivity() {
         var retryDetail by remember { mutableIntStateOf(0) }
         var menu by remember { mutableStateOf<Menu?>(null) }
         var browser by remember { mutableStateOf<Browser?>(null) }
+        var catalogBrowserOffered by rememberSaveable { mutableStateOf(false) }
         val jobs by app.jobs.observe().collectAsState(initial = emptyList())
         val folders by app.jobs.folders().collectAsState(initial = emptyList())
         val releaseState by updates.state.collectAsState()
@@ -203,6 +204,18 @@ class MainActivity : ComponentActivity() {
                     if (current != null && current.stage == job.stage) app.jobs.update(op(current))
                 }
             }
+        fun offerCatalogBrowser(url: String, e: Exception) {
+            if (
+                e is CatalogVerificationRequired &&
+                    tab == "Browse" &&
+                    browser == null &&
+                    menu == null &&
+                    !catalogBrowserOffered
+            ) {
+                catalogBrowserOffered = true
+                browser = Browser(url)
+            }
+        }
         LaunchedEffect(Unit) {
             if (
                 withContext(Dispatchers.IO) {
@@ -235,6 +248,7 @@ class MainActivity : ComponentActivity() {
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 listingError = e.message ?: "Could not load catalog."
+                if (selected == null) offerCatalogBrowser(listingUrl, e)
             } finally {
                 loading = false
             }
@@ -250,6 +264,7 @@ class MainActivity : ComponentActivity() {
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     detailError = e.message ?: "Could not load game."
+                    offerCatalogBrowser(url, e)
                 }
         }
         val notify =
@@ -265,7 +280,9 @@ class MainActivity : ComponentActivity() {
             write(true) {
                 app.jobs.enqueue(
                     Job(
-                        key = listOf(source, f.slug, label).joinToString("|"),
+                        key =
+                            listOf(AxeKinCatalog.queueIdentity(source), f.slug, label)
+                                .joinToString("|"),
                         title = title,
                         source = source,
                         release = label,

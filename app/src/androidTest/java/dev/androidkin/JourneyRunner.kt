@@ -6,7 +6,6 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import androidx.test.runner.AndroidJUnitRunner
 import coil.ImageLoader
-import coil.ImageLoaderFactory
 import dev.androidkin.catalog.AxeKinCatalog
 import java.io.ByteArrayOutputStream
 import okhttp3.*
@@ -19,7 +18,7 @@ class JourneyRunner : AndroidJUnitRunner() {
 }
 
 // Substitute catalog and release records while retaining real Android download handoff.
-class JourneyApp : KinApp(), ImageLoaderFactory {
+class JourneyApp : KinApp() {
     override fun newImageLoader(): ImageLoader =
         ImageLoader.Builder(this)
             .okHttpClient {
