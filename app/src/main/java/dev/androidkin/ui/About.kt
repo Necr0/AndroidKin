@@ -1,5 +1,6 @@
 package dev.androidkin.ui
 
+import android.text.format.Formatter
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -8,12 +9,14 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import dev.androidkin.R
 import dev.androidkin.update.GitHubRelease
 import dev.androidkin.update.ReleaseCatalog
 import dev.androidkin.update.ReleaseState
+import dev.androidkin.update.UpdateDownload
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 
@@ -22,6 +25,8 @@ internal fun AboutScreen(
     installedVersion: String,
     state: ReleaseState,
     check: () -> Unit,
+    download: () -> Unit,
+    install: () -> Unit,
     openLink: (String) -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -29,12 +34,28 @@ internal fun AboutScreen(
         if (maxWidth >= 500.dp) {
             Row(content, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 AppInfo(installedVersion, openLink, Modifier.weight(.85f))
-                ReleaseInfo(installedVersion, state, check, openLink, Modifier.weight(1.15f))
+                ReleaseInfo(
+                    installedVersion,
+                    state,
+                    check,
+                    download,
+                    install,
+                    openLink,
+                    Modifier.weight(1.15f),
+                )
             }
         } else {
             Column(content, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 AppInfo(installedVersion, openLink, Modifier.fillMaxWidth())
-                ReleaseInfo(installedVersion, state, check, openLink, Modifier.fillMaxWidth())
+                ReleaseInfo(
+                    installedVersion,
+                    state,
+                    check,
+                    download,
+                    install,
+                    openLink,
+                    Modifier.fillMaxWidth(),
+                )
             }
         }
     }
@@ -73,6 +94,8 @@ private fun ReleaseInfo(
     installedVersion: String,
     state: ReleaseState,
     check: () -> Unit,
+    download: () -> Unit,
+    install: () -> Unit,
     openLink: (String) -> Unit,
     modifier: Modifier,
 ) {
@@ -82,7 +105,7 @@ private fun ReleaseInfo(
             KinButton(
                 if (state.checking) "Checking for updates…" else "Check for updates",
                 check,
-                enabled = !state.checking,
+                enabled = !state.checking && state.download !is UpdateDownload.Downloading,
             )
             if (state.checking) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (state.failed) Text("Couldn’t check GitHub. Try again.", color = muted)
@@ -99,7 +122,7 @@ private fun ReleaseInfo(
                     )
                 }
                 if (newer && latest.apkUrl != null) {
-                    KinButton("Download update", { openLink(latest.apkUrl) }, primary = true)
+                    UpdateControls(state.download, state.checking, download, install)
                 } else if (!newer && !state.failed) {
                     Text("No update available", color = mint)
                 }
@@ -116,17 +139,56 @@ private fun ReleaseInfo(
 }
 
 @Composable
-internal fun UpdatePrompt(release: GitHubRelease, dismiss: () -> Unit, openLink: (String) -> Unit) {
+private fun UpdateControls(
+    state: UpdateDownload,
+    checking: Boolean,
+    download: () -> Unit,
+    install: () -> Unit,
+) {
+    when (state) {
+        UpdateDownload.Idle ->
+            KinButton("Download update", download, primary = true, enabled = !checking)
+        is UpdateDownload.Downloading -> {
+            val context = LocalContext.current
+            Text("Downloading update…", style = MaterialTheme.typography.labelLarge)
+            if (state.total != null) {
+                LinearProgressIndicator(
+                    progress = { (state.bytes.toFloat() / state.total).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Meta(
+                    "${Formatter.formatShortFileSize(context, state.bytes)} / " +
+                        Formatter.formatShortFileSize(context, state.total)
+                )
+            } else {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Meta(Formatter.formatShortFileSize(context, state.bytes))
+            }
+        }
+        is UpdateDownload.Ready -> {
+            Text("Update ready to install", color = mint)
+            KinButton("Install update", install, primary = true, enabled = !checking)
+        }
+        is UpdateDownload.Failed -> {
+            Text(state.message, color = muted)
+            KinButton("Retry download", download, primary = true, enabled = !checking)
+        }
+    }
+}
+
+@Composable
+internal fun UpdatePrompt(release: GitHubRelease, dismiss: () -> Unit, accept: () -> Unit) {
     ConsoleDialog("Update available", dismiss) {
         Text(
             "AndroidKin v${release.version} is available on GitHub." +
-                if (release.apkUrl != null) " Download the APK, then open it to install the update."
+                if (release.apkUrl != null)
+                    " Download it here, then confirm installation in Android."
                 else ""
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             KinButton(
                 if (release.apkUrl == null) "View release" else "Download update",
-                { openLink(release.apkUrl ?: release.pageUrl) },
+                accept,
                 primary = true,
             )
             KinButton("Later", dismiss)

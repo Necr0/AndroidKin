@@ -28,6 +28,27 @@ class ControllerTest {
             assertTrue(device.wait(Until.hasObject(focusedGame), 5_000))
             device.pressKeyCode(KeyEvent.KEYCODE_BUTTON_A)
             assertTrue(device.wait(Until.hasObject(By.focused(true).text("Download")), 5_000))
+            assertTrue(device.wait(Until.hasObject(By.desc("Open screenshot 1")), 5_000))
+            device.pressKeyCode(KeyEvent.KEYCODE_BUTTON_A)
+            assertTrue(
+                device.wait(Until.hasObject(By.focused(true).text("VikingFile · Default")), 5_000)
+            )
+            device.pressKeyCode(KeyEvent.KEYCODE_DPAD_DOWN)
+            assertTrue(
+                device.wait(Until.hasObject(By.focused(true).text("codeload.github.com")), 5_000)
+            )
+            device.pressKeyCode(KeyEvent.KEYCODE_BUTTON_B)
+            device.pressKeyCode(KeyEvent.KEYCODE_DPAD_DOWN)
+            assertTrue(
+                "The first thumbnail is reachable from Download",
+                device.wait(Until.hasObject(By.focused(true).desc("Open screenshot 1")), 5_000),
+            )
+            device.pressKeyCode(KeyEvent.KEYCODE_BUTTON_A)
+            assertTrue(device.wait(Until.hasObject(By.text("1 / 2")), 5_000))
+            assertTrue(device.wait(Until.hasObject(By.focused(true).text("Next")), 5_000))
+            device.pressKeyCode(KeyEvent.KEYCODE_BUTTON_A)
+            assertTrue(device.wait(Until.hasObject(By.text("2 / 2")), 5_000))
+            device.pressKeyCode(KeyEvent.KEYCODE_BUTTON_B)
             device.pressKeyCode(KeyEvent.KEYCODE_BUTTON_B)
             assertTrue(device.wait(Until.hasObject(focusedGame), 5_000))
             device.pressKeyCode(KeyEvent.KEYCODE_BUTTON_R1)

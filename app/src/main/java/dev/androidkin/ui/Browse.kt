@@ -251,6 +251,10 @@ fun Detail(info: GameDetails, back: () -> Unit, download: () -> Unit) {
                     if (!available) Modifier.focusRequester(action) else Modifier,
                 )
             }
+            if (info.screenshots.isNotEmpty()) {
+                HorizontalDivider(color = line)
+                ScreenshotGallery(info.screenshots)
+            }
             HorizontalDivider(color = line)
             Text(
                 info.description.ifBlank { "No description available." },

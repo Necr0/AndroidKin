@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -32,6 +33,8 @@ import dev.androidkin.storage.ExtractionPolicy
 import dev.androidkin.transfer.TransferClient
 import dev.androidkin.ui.*
 import dev.androidkin.update.ReleaseCatalog
+import dev.androidkin.update.UpdateDownload
+import dev.androidkin.update.UpdateInstaller
 import dev.androidkin.update.UpdateViewModel
 import kotlinx.coroutines.*
 
@@ -46,7 +49,13 @@ class MainActivity : ComponentActivity() {
     private val updates by
         viewModels<UpdateViewModel> {
             viewModelFactory {
-                initializer { UpdateViewModel(ReleaseCatalog(app.http), BuildConfig.VERSION_NAME) }
+                initializer {
+                    UpdateViewModel(
+                        ReleaseCatalog(app.http),
+                        UpdateInstaller(app, app.http),
+                        BuildConfig.VERSION_NAME,
+                    )
+                }
             }
         }
 
@@ -140,6 +149,40 @@ class MainActivity : ComponentActivity() {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
             } catch (_: ActivityNotFoundException) {
                 toast("No browser is available to open GitHub.")
+            }
+        }
+        fun openUpdateInstaller() {
+            val ready = updates.state.value.download as? UpdateDownload.Ready ?: return
+            if (!ready.apk.isFile) {
+                updates.downloadedFileMissing()
+                return
+            }
+            try {
+                startActivity(UpdateInstaller.installIntent(this, ready.apk))
+            } catch (_: ActivityNotFoundException) {
+                toast("Android’s package installer is unavailable.")
+            } catch (_: SecurityException) {
+                toast("Android blocked this installation.")
+            }
+        }
+        val allowUpdates =
+            rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+                if (packageManager.canRequestPackageInstalls()) openUpdateInstaller()
+            }
+        fun installUpdate() {
+            if (packageManager.canRequestPackageInstalls()) {
+                openUpdateInstaller()
+            } else {
+                try {
+                    allowUpdates.launch(
+                        Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.fromParts("package", packageName, null),
+                        )
+                    )
+                } catch (_: ActivityNotFoundException) {
+                    toast("Android’s installation settings are unavailable.")
+                }
             }
         }
         fun write(kick: Boolean = false, block: () -> Unit) {
@@ -305,6 +348,27 @@ class MainActivity : ComponentActivity() {
                         Menu("Choose console", cs.map { it.name }) { queueRelease(game, r, cs[it]) }
             }
         }
+        fun chooseDownload(details: GameDetails, release: Release) {
+            val sources = release.sources
+            menu =
+                Menu(
+                    "Download sources",
+                    sources.map { source ->
+                        val parts =
+                            release.parts.count { part ->
+                                part.mirrors.any { it.sourceName == source }
+                            }
+                        buildString {
+                            append(source)
+                            if (source == "VikingFile") append(" · Default")
+                            if (parts < release.parts.size)
+                                append(" · $parts of ${release.parts.size} parts")
+                        }
+                    },
+                ) { index ->
+                    consoleRelease(details.game, release.copy(preferredSource = sources[index]))
+                }
+        }
         fun mirrors(job: Job) {
             val part = Release.decode(job.release, job.parts).parts.getOrNull(job.part) ?: return
             val gone =
@@ -312,13 +376,20 @@ class MainActivity : ComponentActivity() {
                     (0 until a.length()).map { a.getString(it) }
                 }
             val available = part.mirrors.filter { it.url !in gone }
-            val options = available.filter { it.url != job.selectedHost }.ifEmpty { available }
+            val options =
+                available
+                    .filter { it.url != job.selectedHost }
+                    .ifEmpty { available }
+                    .sortedByDescending { it.viking }
             if (options.isEmpty()) {
                 toast("No other mirror is listed for this file.")
                 return
             }
             menu =
-                Menu("Choose a host", options.map { it.host }) { i ->
+                Menu(
+                    "Choose a host",
+                    options.map { if (it.viking) "${it.host} · VikingFile" else it.host },
+                ) { i ->
                     val host = options[i].url
                     val next =
                         job.copy(
@@ -532,14 +603,14 @@ class MainActivity : ComponentActivity() {
                                     Detail(info!!, { selected = null }) {
                                         val d = info!!
                                         if (d.releases.size == 1)
-                                            consoleRelease(d.game, d.releases.first())
+                                            chooseDownload(d, d.releases.first())
                                         else
                                             menu =
                                                 Menu(
                                                     "Choose base game",
                                                     d.releases.map { it.label },
                                                 ) {
-                                                    consoleRelease(d.game, d.releases[it])
+                                                    chooseDownload(d, d.releases[it])
                                                 }
                                     }
                                 else if (detailError != null)
@@ -555,6 +626,8 @@ class MainActivity : ComponentActivity() {
                                     BuildConfig.VERSION_NAME,
                                     releaseState,
                                     updates::check,
+                                    updates::download,
+                                    ::installUpdate,
                                     ::openGitHub,
                                 )
                             else ->
@@ -621,9 +694,14 @@ class MainActivity : ComponentActivity() {
             }
             if (browser == null && menu == null && rename == null) {
                 releaseState.prompt?.let { release ->
-                    UpdatePrompt(release, updates::dismissPrompt) { link ->
-                        updates.dismissPrompt()
-                        openGitHub(link)
+                    UpdatePrompt(release, updates::dismissPrompt) {
+                        if (release.apkUrl == null) {
+                            updates.dismissPrompt()
+                            openGitHub(release.pageUrl)
+                        } else {
+                            updates.download()
+                            tab = "About"
+                        }
                     }
                 }
             }

@@ -153,14 +153,18 @@ class TransferService : Service() {
                     continue
                 }
                 val job = dao.get(id)!!
-                val preferred = part.mirrors.firstOrNull { it.viking }
+                val source = release.preferredSource.ifBlank { "VikingFile" }
+                val missing = org.json.JSONArray(job.missing)
+                val gone = (0 until missing.length()).map { missing.getString(it) }.toSet()
+                val preferred =
+                    part.mirrors.firstOrNull { it.sourceName == source && it.url !in gone }
                 val host = job.selectedHost.ifBlank { preferred?.url.orEmpty() }
                 if (host.isBlank()) {
                     change(id) {
                         it.copy(
                             stage = Stage.MIRROR,
                             part = index,
-                            message = "VikingFile unavailable. Choose a host for this file.",
+                            message = "$source unavailable. Choose a host for this file.",
                         )
                     }
                     return
@@ -225,9 +229,7 @@ class TransferService : Service() {
                                         .map { i -> missing.getString(i) }
                                         .toSet()
                                 val others = part.mirrors.any { m -> m.url !in gone }
-                                val msg =
-                                    if (preferred?.url == host) "VikingFile unavailable."
-                                    else "This mirror no longer has the file."
+                                val msg = "${Mirror(host).sourceName} no longer has the file."
                                 it.copy(
                                     stage = if (others) Stage.MIRROR else Stage.ERROR,
                                     missing = missing.toString(),

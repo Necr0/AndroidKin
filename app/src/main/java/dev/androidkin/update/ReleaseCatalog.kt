@@ -15,6 +15,8 @@ internal data class GitHubRelease(
     val publishedOn: LocalDate?,
     val pageUrl: String,
     val apkUrl: String?,
+    val apkSha256: String? = null,
+    val apkSize: Long? = null,
 ) {
     fun isNewerThan(installed: String): Boolean {
         val latest = StableVersion.parse(version) ?: return false
@@ -83,11 +85,13 @@ internal class ReleaseCatalog(http: OkHttpClient) {
         val expectedUrl = "$PROJECT_URL/releases/download/$tag/$name"
         val assets = json.optJSONArray("assets")
         val officialApk =
-            (0 until (assets?.length() ?: 0)).any { index ->
-                val asset = assets?.optJSONObject(index) ?: return@any false
-                asset.optString("name") == name &&
-                    asset.optString("state") == "uploaded" &&
-                    asset.optString("browser_download_url") == expectedUrl
+            (0 until (assets?.length() ?: 0)).firstNotNullOfOrNull { index ->
+                val asset = assets?.optJSONObject(index) ?: return@firstNotNullOfOrNull null
+                asset.takeIf {
+                    asset.optString("name") == name &&
+                        asset.optString("state") == "uploaded" &&
+                        asset.optString("browser_download_url") == expectedUrl
+                }
             }
         val notes = json.optString("body", "").takeUnless { json.isNull("body") }.orEmpty()
         return GitHubRelease(
@@ -102,7 +106,13 @@ internal class ReleaseCatalog(http: OkHttpClient) {
                 runCatching { LocalDate.parse(json.optString("published_at").take(10)) }
                     .getOrNull(),
             pageUrl = "$PROJECT_URL/releases/tag/$tag",
-            apkUrl = expectedUrl.takeIf { officialApk },
+            apkUrl = expectedUrl.takeIf { officialApk != null },
+            apkSha256 =
+                officialApk
+                    ?.optString("digest")
+                    ?.takeIf { it.matches(Regex("sha256:[a-fA-F0-9]{64}")) }
+                    ?.removePrefix("sha256:"),
+            apkSize = officialApk?.optLong("size")?.takeIf { it > 0 },
         )
     }
 

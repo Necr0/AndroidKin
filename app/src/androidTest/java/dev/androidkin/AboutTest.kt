@@ -16,6 +16,26 @@ class AboutTest {
     private val device = UiDevice.getInstance(instrumentation)
 
     @Test
+    fun downloadStaysInAboutAndRejectsAnInvalidApk() {
+        val app = instrumentation.targetContext.applicationContext as JourneyApp
+        app.latestReleaseVersion = "9.0.0"
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                val download = device.wait(Until.findObject(By.text("Download update")), 10_000)
+                assertNotNull("The startup prompt offers the update", download)
+                download.click()
+                val retry = device.wait(Until.findObject(By.text("Retry download")), 10_000)
+                assertNotNull("Invalid APK returns to an in-app retry", retry)
+                assertTrue(device.hasObject(By.text("Latest release v9.0.0")))
+                assertTrue(device.hasObject(By.text("The downloaded file isn’t a readable APK.")))
+                assertFalse(device.hasObject(By.text("Install update")))
+            }
+        } finally {
+            app.latestReleaseVersion = BuildConfig.VERSION_NAME
+        }
+    }
+
+    @Test
     fun showsAboutDetailsAndPromptsForANewerGitHubRelease() {
         val app = instrumentation.targetContext.applicationContext as JourneyApp
         app.latestReleaseVersion = "9.0.0"

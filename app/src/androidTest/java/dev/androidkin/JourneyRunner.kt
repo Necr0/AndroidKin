@@ -2,8 +2,13 @@ package dev.androidkin
 
 import android.app.Application
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
 import androidx.test.runner.AndroidJUnitRunner
+import coil.ImageLoader
+import coil.ImageLoaderFactory
 import dev.androidkin.catalog.AxeKinCatalog
+import java.io.ByteArrayOutputStream
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -14,7 +19,35 @@ class JourneyRunner : AndroidJUnitRunner() {
 }
 
 // Substitute catalog and release records while retaining real Android download handoff.
-class JourneyApp : KinApp() {
+class JourneyApp : KinApp(), ImageLoaderFactory {
+    override fun newImageLoader(): ImageLoader =
+        ImageLoader.Builder(this)
+            .okHttpClient {
+                OkHttpClient.Builder()
+                    .addInterceptor { chain ->
+                        val request = chain.request()
+                        if (request.url.host != "example.org")
+                            return@addInterceptor chain.proceed(request)
+                        val color =
+                            if (request.url.encodedPath == "/screen-1.png") Color.rgb(38, 104, 87)
+                            else Color.rgb(67, 87, 136)
+                        val image = Bitmap.createBitmap(320, 180, Bitmap.Config.ARGB_8888)
+                        image.eraseColor(color)
+                        val bytes = ByteArrayOutputStream()
+                        image.compress(Bitmap.CompressFormat.PNG, 100, bytes)
+                        image.recycle()
+                        Response.Builder()
+                            .request(request)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(bytes.toByteArray().toResponseBody("image/png".toMediaType()))
+                            .build()
+                    }
+                    .build()
+            }
+            .build()
+
     @Volatile var latestReleaseVersion = BuildConfig.VERSION_NAME
     val transferStarted = java.util.concurrent.CountDownLatch(1)
     val allowTransfer = java.util.concurrent.CountDownLatch(1)
@@ -37,6 +70,36 @@ class JourneyApp : KinApp() {
                         .body(fixture.toResponseBody("application/json".toMediaType()))
                         .build()
                 }
+                if (chain.request().url.host == "vikingfile.com") {
+                    return@addInterceptor Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(404)
+                        .message("Missing")
+                        .body("".toResponseBody())
+                        .build()
+                }
+                if (
+                    chain.request().url.host == "github.com" &&
+                        chain
+                            .request()
+                            .url
+                            .encodedPath
+                            .startsWith("/Necr0/AndroidKin/releases/download/")
+                ) {
+                    return@addInterceptor Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(
+                            "Invalid APK test payload"
+                                .toResponseBody(
+                                    "application/vnd.android.package-archive".toMediaType()
+                                )
+                        )
+                        .build()
+                }
                 if (chain.request().url.host == "codeload.github.com") {
                     if (transferStarted.count > 0) {
                         transferStarted.countDown()
@@ -54,7 +117,8 @@ class JourneyApp : KinApp() {
         val console = """{"name":"PlayStation Portable","slug":"psp"}"""
         val game =
             """{"title":"AndroidKin transfer sample","description":"An openly accessible test archive.","slug":"demo","fileSize":"1 KB","platforms":[$console],
-            "downloadLinks":[{"url":"https://codeload.github.com/octocat/Hello-World/zip/refs/heads/master","type":"base"}]}"""
+            "screenshots":[{"url":"https://example.org/screen-1.png","sortOrder":0},{"url":"https://example.org/screen-2.png","sortOrder":1}],
+            "downloadLinks":[{"url":"https://vikingfile.com/f/missing","type":"base"},{"url":"https://codeload.github.com/octocat/Hello-World/zip/refs/heads/master","type":"base"}]}"""
         val fixture =
             OkHttpClient.Builder()
                 .addInterceptor { chain ->

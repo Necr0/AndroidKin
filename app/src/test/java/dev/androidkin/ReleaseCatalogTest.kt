@@ -13,6 +13,7 @@ import org.junit.Test
 class ReleaseCatalogTest {
     private val download =
         "https://github.com/Necr0/AndroidKin/releases/download/v0.10.0/AndroidKin-0.10.0.apk"
+    private val digest = "2a94b2aa25c1e6dcb26fa5acc32a4afcff3e8b635fb08433d96353ba3d99b6fd"
 
     private fun catalog(downloadUrl: String = download, code: Int = 200): ReleaseCatalog =
         ReleaseCatalog(
@@ -30,7 +31,8 @@ class ReleaseCatalogTest {
                         .message("Test response")
                         .body(
                             """{"tag_name":"v0.10.0","body":"## Changes\n\n- Added updates.",
-                            "assets":[{"name":"AndroidKin-0.10.0.apk","state":"uploaded","browser_download_url":"$downloadUrl"}]}"""
+                            "assets":[{"name":"AndroidKin-0.10.0.apk","state":"uploaded","browser_download_url":"$downloadUrl",
+                            "size":24630359,"digest":"sha256:$digest"}]}"""
                                 .toResponseBody()
                         )
                         .build()
@@ -44,6 +46,8 @@ class ReleaseCatalogTest {
         assertEquals("0.10.0", release.version)
         assertTrue(release.notes.contains("Added updates."))
         assertEquals(download, release.apkUrl)
+        assertEquals(digest, release.apkSha256)
+        assertEquals(24630359L, release.apkSize)
         assertEquals("https://github.com/Necr0/AndroidKin/releases/tag/v0.10.0", release.pageUrl)
     }
 

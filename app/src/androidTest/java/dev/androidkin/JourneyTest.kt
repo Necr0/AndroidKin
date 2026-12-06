@@ -44,6 +44,7 @@ class JourneyTest {
         assertTrue("Game card shows its size", device.wait(Until.hasObject(By.text("1 KB")), 15000))
         tap("AndroidKin transfer sample")
         tap("Download")
+        tap("VikingFile · Default")
         val create =
             device.wait(Until.findObject(By.descContains("New folder")), 5000)
                 ?: device.findObject(
@@ -67,6 +68,7 @@ class JourneyTest {
         use.click()
         val allow = device.findObject(UiSelector().textMatches("(?i)allow"))
         if (allow.waitForExists(4000)) allow.click()
+        assertNotNull("Unavailable sources move to Waiting", waitForNode(By.text("Waiting"), 5000))
         tap("Choose host")
         tap("codeload.github.com")
         assertTrue(
@@ -74,6 +76,10 @@ class JourneyTest {
             app.transferStarted.await(25, java.util.concurrent.TimeUnit.SECONDS),
         )
         try {
+            assertNotNull(
+                "The active download is featured",
+                waitForNode(By.text("In progress"), 5000),
+            )
             tap("Pause")
             assertNotNull(
                 "Pause request is visible",

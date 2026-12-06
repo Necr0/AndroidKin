@@ -63,6 +63,35 @@ class CatalogTest {
     }
 
     @Test
+    fun detailReadsScreenshotsAndReleaseKeepsChosenHostAndFallbacks() {
+        val details =
+            AxeKinCatalog.parseDetail(
+                page(
+                    """{"uploadBaseUrl":"https://assets.example.org/", "game":{
+                "title":"Demo","slug":"demo","platforms":[],
+                "screenshots":[{"url":"/uploads/second.webp","sortOrder":1},
+                               {"url":"/uploads/first.webp","sortOrder":0},
+                               {"url":"/uploads/second.webp","sortOrder":2},{}],
+                "downloadLinks":[{"type":"base","url":"https://example.org/download"},
+                                 {"type":"base","url":"https://vikingfile.com/f/default"}]}}"""
+                ),
+                source,
+            )
+        assertEquals(
+            listOf(
+                "https://assets.example.org/uploads/first.webp",
+                "https://assets.example.org/uploads/second.webp",
+            ),
+            details.screenshots,
+        )
+        val release = details.releases.single()
+        assertEquals(listOf("VikingFile", "example.org"), release.sources)
+        assertEquals(release, Release.decode(release.label, release.encode()))
+        val selected = release.copy(preferredSource = "example.org")
+        assertEquals(selected, Release.decode(selected.label, selected.encode()))
+    }
+
+    @Test
     fun changedMarkupIsAnError() {
         assertThrows(IllegalArgumentException::class.java) {
             AxeKinCatalog.parsePage("<p>Verification</p>", source)

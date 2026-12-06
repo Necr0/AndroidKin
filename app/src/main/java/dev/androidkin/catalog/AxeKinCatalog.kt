@@ -28,37 +28,60 @@ data class Mirror(val url: String) {
 
     val viking
         get() = host in setOf("vikingfile.com", "vik1ngfile.site", "vik1ngf1le.online")
+
+    val sourceName
+        get() = if (viking) "VikingFile" else host
 }
 
 data class Part(val label: String, val mirrors: List<Mirror>)
 
-data class Release(val label: String, val parts: List<Part>) {
+data class Release(val label: String, val parts: List<Part>, val preferredSource: String = "") {
+    val sources: List<String>
+        get() =
+            parts
+                .flatMap { it.mirrors }
+                .map { it.sourceName }
+                .distinct()
+                .sortedWith(compareBy({ it != "VikingFile" }, { it }))
+
     fun encode(): String =
         JSONArray(
                 parts.map { p ->
                     JSONObject()
                         .put("label", p.label)
                         .put("urls", JSONArray(p.mirrors.map { it.url }))
+                        .apply {
+                            if (preferredSource.isNotBlank())
+                                put("preferredSource", preferredSource)
+                        }
                 }
             )
             .toString()
 
     companion object {
-        fun decode(label: String, json: String) =
-            Release(
+        fun decode(label: String, json: String): Release {
+            val parts = JSONArray(json).objects()
+            return Release(
                 label,
-                JSONArray(json).objects().map { obj ->
+                parts.map { obj ->
                     val urls = obj.getJSONArray("urls")
                     Part(
                         obj.getString("label"),
                         (0 until urls.length()).map { Mirror(urls.getString(it)) },
                     )
                 },
+                parts.firstOrNull()?.optString("preferredSource").orEmpty(),
             )
+        }
     }
 }
 
-data class GameDetails(val game: Game, val description: String, val releases: List<Release>)
+data class GameDetails(
+    val game: Game,
+    val description: String,
+    val releases: List<Release>,
+    val screenshots: List<String> = emptyList(),
+)
 
 internal fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
 
@@ -192,10 +215,38 @@ class AxeKinCatalog(
                             )
                         )
                 }
+            val assets = p.string("uploadBaseUrl").toHttpUrlOrNull() ?: url.toHttpUrl()
+            val shots =
+                obj.optJSONArray("screenshots") ?: p.optJSONArray("screenshots") ?: JSONArray()
+            val screenshots =
+                (0 until shots.length())
+                    .sortedBy { index ->
+                        shots.optJSONObject(index)?.optInt("sortOrder", index) ?: index
+                    }
+                    .mapNotNull { index ->
+                        val path =
+                            when (val shot = shots.opt(index)) {
+                                is String -> shot
+                                is JSONObject ->
+                                    shot
+                                        .string("url")
+                                        .ifBlank { shot.string("imageUrl") }
+                                        .ifBlank { shot.string("path") }
+                                else -> ""
+                            }
+                        path
+                            .trim()
+                            .takeIf(String::isNotEmpty)
+                            ?.let { assets.resolve(it) }
+                            ?.takeIf { it.isHttps }
+                            ?.toString()
+                    }
+                    .distinct()
             return GameDetails(
-                game(obj, url, p.string("uploadBaseUrl").ifBlank { url }),
+                game(obj, url, assets.toString()),
                 Jsoup.parse(obj.string("description")).text(),
                 releases,
+                screenshots,
             )
         }
     }
