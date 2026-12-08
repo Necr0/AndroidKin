@@ -655,6 +655,7 @@ class MainActivity : ComponentActivity() {
                             else ->
                                 FoldersScreen(
                                     folders,
+                                    jobs.filter { it.stage == Stage.READY }.map { it.id },
                                     {
                                         if (consoles.isEmpty())
                                             toast("Load the catalog to see available consoles.")

@@ -1,5 +1,6 @@
 package dev.androidkin.transfer
 
+import dev.androidkin.storage.romFileExtensions
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -535,7 +536,7 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
         val looksLikePage = probe.startsWith("<") || probe.startsWith("{") || probe.startsWith("[")
         val hasAttachment = disposition?.startsWith("attachment", ignoreCase = true) == true
         return looksLikePage ||
-            (!hasAttachment && name.substringAfterLast('.', "").lowercase() !in fileExtensions)
+            (!hasAttachment && name.substringAfterLast('.', "").lowercase() !in romFileExtensions)
     }
 
     private fun responseValidator(response: Response, previous: String?): String {
@@ -579,59 +580,6 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
                 "X-Amz-Content-Sha256",
             )
         private val contentRangePattern = Regex("""bytes (\d+)-(\d+)/(\d+)""")
-        private val fileExtensions =
-            setOf(
-                "zip",
-                "7z",
-                "rar",
-                "iso",
-                "chd",
-                "cue",
-                "bin",
-                "img",
-                "pbp",
-                "cso",
-                "rvz",
-                "gcz",
-                "wbfs",
-                "wad",
-                "wua",
-                "wux",
-                "wud",
-                "nsp",
-                "nsz",
-                "xci",
-                "xcz",
-                "pkg",
-                "vpk",
-                "3ds",
-                "cia",
-                "nds",
-                "gba",
-                "gb",
-                "gbc",
-                "nes",
-                "fds",
-                "sfc",
-                "smc",
-                "z64",
-                "n64",
-                "v64",
-                "md",
-                "gen",
-                "smd",
-                "sms",
-                "gg",
-                "32x",
-                "a26",
-                "a78",
-                "pce",
-                "gdi",
-                "cdi",
-                "nkit",
-                "001",
-                "002",
-            )
 
         fun filename(disposition: String?, suggested: String, path: String): String {
             val value = disposition.orEmpty()
