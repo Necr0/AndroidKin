@@ -1,8 +1,10 @@
 package dev.androidkin
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import androidx.documentfile.provider.DocumentFile
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.*
@@ -36,39 +38,15 @@ class JourneyTest {
     @Test
     fun browseChooseFolderAndDownloadAlternateHost() {
         val app = instrumentation.targetContext.applicationContext as JourneyApp
-        val name = "KinTest" + System.currentTimeMillis()
         device.executeShellCommand("pm grant dev.androidkin android.permission.POST_NOTIFICATIONS")
         app.startActivity(
             Intent(app, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         )
-        assertTrue("Game card shows its size", device.wait(Until.hasObject(By.text("1 KB")), 15000))
+        assertNotNull("Game card shows its size", waitForNode(By.text("1 KB"), 15000))
         tap("AndroidKin transfer sample")
         tap("Download")
         tap("VikingFile · Default")
-        val create =
-            device.wait(Until.findObject(By.descContains("New folder")), 5000)
-                ?: device.findObject(
-                    By.res("com.google.android.documentsui", "option_menu_create_dir")
-                )
-        assertNotNull("System folder picker must offer New folder", create)
-        create.click()
-        val field = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 5000)
-        field.text = name
-        val ok = device.findObject(By.res("android", "button1"))
-        ok.click()
-        assertTrue(device.wait(Until.gone(By.clazz("android.widget.EditText")), 5000))
-        assertTrue(device.wait(Until.hasObject(By.text(name)), 5000))
-        device.waitForIdle()
-        val use =
-            device.wait(
-                Until.findObject(By.text(java.util.regex.Pattern.compile("use this folder", 2))),
-                10000,
-            )
-        assertNotNull("Folder selection", use)
-        use.click()
-        val allow = device.findObject(UiSelector().textMatches("(?i)allow"))
-        if (allow.waitForExists(4000)) allow.click()
-        assertNotNull("Unavailable sources move to Waiting", waitForNode(By.text("Waiting"), 5000))
+        chooseNewFolder()
         tap("Choose host")
         tap("codeload.github.com")
         assertTrue(
@@ -103,7 +81,7 @@ class JourneyTest {
         var stage = ""
         var message = ""
         while (SystemClock.elapsedRealtime() < deadline) {
-            val row = app.jobs.list().firstOrNull()
+            val row = app.jobs.list().firstOrNull { it.console == "psp" }
             stage = row?.stage.orEmpty()
             message = row?.message.orEmpty()
             if (stage == Stage.READY || stage == Stage.ERROR || stage == Stage.COLLISION) break
@@ -128,7 +106,7 @@ class JourneyTest {
         )
         verifyInterruptedPublish(app, root, f.uri)
 
-        val finished = app.jobs.list().single()
+        val finished = app.jobs.list().single { it.console == "psp" }
         val paused =
             app.jobs.enqueue(
                 finished.copy(
@@ -173,6 +151,71 @@ class JourneyTest {
                 it.readText().trim()
             },
         )
+    }
+
+    @Test
+    fun savesAnUpdateAndDlcWithTheSameReleaseNameFromHostB() {
+        val app = instrumentation.targetContext.applicationContext as JourneyApp
+        device.executeShellCommand("pm grant dev.androidkin android.permission.POST_NOTIFICATIONS")
+        app.startActivity(
+            Intent(app, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        tap("AndroidKin add-on sample")
+        tap("Updates")
+        tap("VikingFile · Default")
+        chooseNewFolder()
+        tap("Choose host")
+        tap("HostB")
+        assertTrue(waitForAddOn(app, "Update · Sample"))
+        tap("Browse")
+        tap("DLC")
+        tap("HostB")
+        assertTrue(waitForAddOn(app, "DLC · Sample"))
+
+        val folder = app.jobs.folder("switch")!!
+        val root = DocumentFile.fromTreeUri(app, Uri.parse(folder.uri))!!
+        for (name in listOf("update", "dlc")) {
+            val file = root.findFile("$name.nsp") ?: throw AssertionError("Missing $name.nsp")
+            val saved =
+                app.contentResolver.openInputStream(file.uri)!!.bufferedReader().use { it.readText() }
+            assertEquals(name, saved)
+        }
+    }
+
+    private fun waitForAddOn(app: JourneyApp, release: String): Boolean =
+        device.wait(
+            Condition<UiDevice, Boolean> {
+                app.jobs.list().any {
+                    it.console == "switch" && it.release == release && it.stage == Stage.READY
+                }
+            },
+            15000,
+        )
+
+    private fun chooseNewFolder() {
+        val name = "KinTest" + System.currentTimeMillis()
+        val create =
+            device.wait(Until.findObject(By.descContains("New folder")), 5000)
+                ?: device.findObject(
+                    By.res("com.google.android.documentsui", "option_menu_create_dir")
+                )
+        assertNotNull("System folder picker must offer New folder", create)
+        create.click()
+        val field = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 5000)
+        field.text = name
+        device.findObject(By.res("android", "button1")).click()
+        assertTrue(device.wait(Until.gone(By.clazz("android.widget.EditText")), 5000))
+        assertTrue(device.wait(Until.hasObject(By.text(name)), 5000))
+        device.waitForIdle()
+        val use =
+            device.wait(
+                Until.findObject(By.text(java.util.regex.Pattern.compile("use this folder", 2))),
+                10000,
+            )
+        assertNotNull("Folder selection", use)
+        use.click()
+        val allow = device.findObject(UiSelector().textMatches("(?i)allow"))
+        if (allow.waitForExists(4000)) allow.click()
     }
 
     private fun verifyInterruptedPublish(

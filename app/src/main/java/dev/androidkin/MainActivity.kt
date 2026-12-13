@@ -276,17 +276,15 @@ class MainActivity : ComponentActivity() {
         var pendingLabel by rememberSaveable { mutableStateOf("") }
         var pendingParts by rememberSaveable { mutableStateOf("") }
         var repair by rememberSaveable { mutableLongStateOf(0L) }
-        fun enqueue(title: String, source: String, label: String, parts: String, f: ConsoleFolder) {
+        fun enqueue(title: String, source: String, release: Release, f: ConsoleFolder) {
             write(true) {
                 app.jobs.enqueue(
                     Job(
-                        key =
-                            listOf(AxeKinCatalog.queueIdentity(source), f.slug, label)
-                                .joinToString("|"),
+                        key = release.queueKey(source, f.slug),
                         title = title,
                         source = source,
-                        release = label,
-                        parts = parts,
+                        release = release.queueLabel,
+                        parts = release.encode(),
                         folder = f.uri,
                         policy = f.policy,
                         console = f.slug,
@@ -333,7 +331,12 @@ class MainActivity : ComponentActivity() {
                                 }
                         }
                         if (pendingGame.isNotEmpty())
-                            enqueue(pendingGame, pendingSource, pendingLabel, pendingParts, f)
+                            enqueue(
+                                pendingGame,
+                                pendingSource,
+                                Release.decode(pendingLabel, pendingParts),
+                                f,
+                            )
                     } catch (e: Exception) {
                         toast("Folder access failed. Choose a writable directory.")
                     }
@@ -353,7 +356,7 @@ class MainActivity : ComponentActivity() {
         fun queueRelease(game: Game, r: Release, c: Console) {
             val f = folders.find { it.slug == c.slug }
             if (f == null) pick(c, game, r)
-            else enqueue(game.title, game.url, r.label, r.encode(), f)
+            else enqueue(game.title, game.url, r, f)
         }
         fun consoleRelease(game: Game, r: Release) {
             val cs = game.consoles
@@ -386,6 +389,13 @@ class MainActivity : ComponentActivity() {
                     consoleRelease(details.game, release.copy(preferredSource = sources[index]))
                 }
         }
+        fun chooseRelease(details: GameDetails, kind: DownloadKind) {
+            val releases = details.releases.filter { it.kind == kind }
+            if (releases.size == 1) chooseDownload(details, releases.single())
+            else menu = Menu("Choose ${kind.label}", releases.map { it.label }) {
+                chooseDownload(details, releases[it])
+            }
+        }
         fun mirrors(job: Job) {
             val part = Release.decode(job.release, job.parts).parts.getOrNull(job.part) ?: return
             val gone =
@@ -405,17 +415,21 @@ class MainActivity : ComponentActivity() {
             menu =
                 Menu(
                     "Choose a host",
-                    options.map { if (it.viking) "${it.host} · VikingFile" else it.host },
+                    options.map { if (it.viking) "${it.host} · VikingFile" else it.sourceName },
                 ) { i ->
-                    val host = options[i].url
+                    val mirror = options[i]
+                    val host = mirror.url
                     val next =
                         job.copy(
                             selectedHost = host,
                             browserUrl = host,
                             url = "",
+                            agent = "",
+                            referer = "",
                             validator = "",
                             filename = "",
-                            stage = Stage.HOST,
+                            stage = if (mirror.hostB) Stage.QUEUED else Stage.HOST,
+                            message = "",
                         )
                     scope.launch {
                         val saved =
@@ -428,7 +442,9 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             }
-                        if (saved) browser = Browser(host, next)
+                        if (saved) {
+                            if (mirror.hostB) app.kick() else browser = Browser(host, next)
+                        }
                     }
                 }
         }
@@ -622,18 +638,10 @@ class MainActivity : ComponentActivity() {
                                         },
                                     )
                                 else if (info != null)
-                                    Detail(info!!, { selected = null }) {
-                                        val d = info!!
-                                        if (d.releases.size == 1)
-                                            chooseDownload(d, d.releases.first())
-                                        else
-                                            menu =
-                                                Menu(
-                                                    "Choose base game",
-                                                    d.releases.map { it.label },
-                                                ) {
-                                                    chooseDownload(d, d.releases[it])
-                                                }
+                                    info!!.let { details ->
+                                        Detail(details, { selected = null }) {
+                                            chooseRelease(details, it)
+                                        }
                                     }
                                 else if (detailError != null)
                                     Message(

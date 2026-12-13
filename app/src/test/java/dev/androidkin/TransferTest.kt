@@ -1,5 +1,6 @@
 package dev.androidkin
 
+import dev.androidkin.catalog.Mirror
 import dev.androidkin.transfer.*
 import java.io.File
 import java.io.RandomAccessFile
@@ -72,6 +73,32 @@ class TransferTest {
             assertEquals("demo.iso", (result as Fetch.Saved).name)
             assertEquals("sample", file.readText())
         }
+
+    @Test
+    fun savesHostBAttachmentWithItsOriginalFilename() {
+        val http =
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val request = chain.request()
+                    assertEquals("https://hostb.org/2DTP/download", request.url.toString())
+                    reply(
+                        request,
+                        200,
+                        "sample",
+                        "Content-Type" to "application/octet-stream",
+                        "Content-Disposition" to "attachment; filename*=UTF=8''Update%20v1.2.nsp",
+                    )
+                }
+                .build()
+        val file = File.createTempFile("kin-hostb", ".part")
+        try {
+            val result = TransferClient(http).fetch(Mirror("https://hostb.org/2DTP").downloadUrl, file)
+            assertEquals("Update v1.2.nsp", (result as Fetch.Saved).name)
+            assertEquals("sample", file.readText())
+        } finally {
+            file.delete()
+        }
+    }
 
     @Test
     fun htmlIsHostInteraction() =

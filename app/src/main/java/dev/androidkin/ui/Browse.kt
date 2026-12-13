@@ -216,10 +216,11 @@ fun Browse(
 }
 
 @Composable
-fun Detail(info: GameDetails, back: () -> Unit, download: () -> Unit) {
+@OptIn(ExperimentalLayoutApi::class)
+fun Detail(info: GameDetails, back: () -> Unit, download: (DownloadKind) -> Unit) {
     val action = remember { FocusRequester() }
     val mode = LocalInputModeManager.current
-    val available = info.releases.isNotEmpty()
+    val kinds = DownloadKind.entries.filter { kind -> info.releases.any { it.kind == kind } }
     Row(
         Modifier.fillMaxSize().padding(horizontal = 18.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(22.dp),
@@ -237,20 +238,31 @@ fun Detail(info: GameDetails, back: () -> Unit, download: () -> Unit) {
                     .joinToString("   /   ")
             )
             ScreenTitle(info.game.title)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                KinButton(
-                    if (available) "Download" else "No base-game links",
-                    download,
-                    if (available) Modifier.focusRequester(action) else Modifier,
-                    primary = true,
-                    enabled = available,
-                )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for ((index, kind) in kinds.withIndex()) {
+                    val label =
+                        when (kind) {
+                            DownloadKind.BASE -> "Download"
+                            DownloadKind.UPDATE -> "Updates"
+                            DownloadKind.DLC -> "DLC"
+                        }
+                    KinButton(
+                        label,
+                        { download(kind) },
+                        if (index == 0) Modifier.focusRequester(action) else Modifier,
+                        primary = index == 0,
+                    )
+                }
                 KinButton(
                     "‹  Browse",
                     back,
-                    if (!available) Modifier.focusRequester(action) else Modifier,
+                    if (kinds.isEmpty()) Modifier.focusRequester(action) else Modifier,
                 )
             }
+            if (kinds.isEmpty()) Meta("No download links")
             if (info.screenshots.isNotEmpty()) {
                 HorizontalDivider(color = line)
                 ScreenshotGallery(info.screenshots)

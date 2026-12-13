@@ -157,7 +157,7 @@ class TransferService : Service() {
                 val missing = org.json.JSONArray(job.missing)
                 val gone = (0 until missing.length()).map { missing.getString(it) }.toSet()
                 val preferred =
-                    part.mirrors.firstOrNull { it.sourceName == source && it.url !in gone }
+                    part.mirrors.firstOrNull { it.matchesSource(source) && it.url !in gone }
                 val host = job.selectedHost.ifBlank { preferred?.url.orEmpty() }
                 if (host.isBlank()) {
                     change(id) {
@@ -170,7 +170,8 @@ class TransferService : Service() {
                     return
                 }
                 change(id) { it.copy(part = index, selectedHost = host, stage = Stage.ACTIVE) }
-                val target = job.url.ifBlank { host }
+                val mirror = Mirror(host)
+                val target = job.url.ifBlank { mirror.downloadUrl }
                 val temp = File(root, "part-$index.partial")
                 var updateAt = 0L
                 val result =
@@ -184,7 +185,7 @@ class TransferService : Service() {
                             referer = job.referer,
                             suggestedName = job.filename,
                             expectedTotal = job.total,
-                            refreshFrom = host.takeIf { Mirror(it).viking }.orEmpty(),
+                            refreshFrom = host.takeIf { mirror.viking }.orEmpty(),
                             onHeaders = { tag, name -> dao.headers(id, tag, name) },
                         ) { bytes, total ->
                             checkpoint()

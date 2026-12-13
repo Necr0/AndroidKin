@@ -584,7 +584,8 @@ class TransferClient(http: OkHttpClient, private val allowHttp: Boolean = false)
         fun filename(disposition: String?, suggested: String, path: String): String {
             val value = disposition.orEmpty()
             val utf =
-                Regex("""filename\*\s*=\s*UTF-8''([^;]+)""", RegexOption.IGNORE_CASE)
+                // HostB sends UTF=8 in its extended filename header.
+                Regex("""filename\*\s*=\s*UTF[-=]8''([^;]+)""", RegexOption.IGNORE_CASE)
                     .find(value)
                     ?.groupValues
                     ?.get(1)

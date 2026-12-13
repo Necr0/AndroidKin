@@ -31,13 +31,48 @@ data class Mirror(val url: String) {
     val viking
         get() = host in setOf("vikingfile.com", "vik1ngfile.site", "vik1ngf1le.online")
 
+    val hostB
+        get() = host == "hostb.org"
+
     val sourceName
-        get() = if (viking) "VikingFile" else host
+        get() =
+            when {
+                viking -> "VikingFile"
+                hostB -> "HostB"
+                else -> host
+            }
+
+    fun matchesSource(source: String): Boolean = source == sourceName || (hostB && source == host)
+
+    val downloadUrl: String
+        get() {
+            if (!hostB) return url
+            val page = url.toHttpUrl()
+            val slug = page.encodedPath.trim('/')
+            // HostB serves a landing page at /<slug> and an attachment at /<slug>/download.
+            if (!page.isHttps || !hostBSlug.matches(slug)) return url
+            return page.newBuilder().encodedPath("/$slug/download").build().toString()
+        }
+
+    private companion object {
+        val hostBSlug = Regex("[A-Z0-9][A-Za-z0-9_-]*")
+    }
 }
 
 data class Part(val label: String, val mirrors: List<Mirror>)
 
-data class Release(val label: String, val parts: List<Part>, val preferredSource: String = "") {
+enum class DownloadKind(val id: String, val label: String) {
+    BASE("base", "Base game"),
+    UPDATE("update", "Update"),
+    DLC("dlc", "DLC"),
+}
+
+data class Release(
+    val label: String,
+    val parts: List<Part>,
+    val preferredSource: String = "",
+    val kind: DownloadKind = DownloadKind.BASE,
+) {
     val sources: List<String>
         get() =
             parts
@@ -46,6 +81,15 @@ data class Release(val label: String, val parts: List<Part>, val preferredSource
                 .distinct()
                 .sortedWith(compareBy({ it != "VikingFile" }, { it }))
 
+    val queueLabel: String
+        get() =
+            if (kind == DownloadKind.BASE || label == kind.label) label else "${kind.label} · $label"
+
+    internal fun queueKey(gameUrl: String, console: String): String {
+        val key = "${AxeKinCatalog.queueIdentity(gameUrl)}|$console|$label"
+        return if (kind == DownloadKind.BASE) key else "${kind.id}|$key"
+    }
+
     fun encode(): String =
         JSONArray(
                 parts.map { p ->
@@ -53,6 +97,7 @@ data class Release(val label: String, val parts: List<Part>, val preferredSource
                         .put("label", p.label)
                         .put("urls", JSONArray(p.mirrors.map { it.url }))
                         .apply {
+                            if (kind != DownloadKind.BASE) put("kind", kind.id)
                             if (preferredSource.isNotBlank())
                                 put("preferredSource", preferredSource)
                         }
@@ -63,6 +108,7 @@ data class Release(val label: String, val parts: List<Part>, val preferredSource
     companion object {
         fun decode(label: String, json: String): Release {
             val parts = JSONArray(json).objects()
+            val first = parts.firstOrNull()
             return Release(
                 label,
                 parts.map { obj ->
@@ -72,7 +118,9 @@ data class Release(val label: String, val parts: List<Part>, val preferredSource
                         (0 until urls.length()).map { Mirror(urls.getString(it)) },
                     )
                 },
-                parts.firstOrNull()?.optString("preferredSource").orEmpty(),
+                first?.optString("preferredSource").orEmpty(),
+                DownloadKind.entries.firstOrNull { it.id == first?.optString("kind") }
+                    ?: DownloadKind.BASE,
             )
         }
     }
@@ -198,57 +246,7 @@ class AxeKinCatalog(private val http: OkHttpClient, val base: String = SITE_URL)
         fun parseDetail(html: String, url: String): GameDetails {
             val p = props(html)
             val obj = p.getJSONObject("game")
-            val groups = linkedMapOf<String, LinkedHashMap<String, MutableList<Mirror>>>()
-            val numbered =
-                Regex(
-                    """^(.*?)\s*[\[( -]*part\s+(\d+)\s*(?:of|/)\s*(\d+)[\])]?$""",
-                    RegexOption.IGNORE_CASE,
-                )
-            val expectedParts = mutableMapOf<String, Int>()
-            for (link in obj.getJSONArray("downloadLinks").objects()) {
-                require(link.string("type").isNotBlank()) {
-                    "AxeKin returned an unrecognized download entry."
-                }
-                if (link.string("type") != "base") continue
-                val target =
-                    link.string("url").toHttpUrlOrNull()?.takeIf { it.isHttps }
-                        ?: error("AxeKin returned an unreadable base-game link.")
-                val name = link.string("name").ifBlank { "Base game" }
-                val match = numbered.matchEntire(name)
-                val label = match?.groupValues?.get(1)?.trim()?.ifBlank { "Base game" } ?: name
-                val part = match?.groupValues?.get(2) ?: ""
-                if (match != null) expectedParts[label] = match.groupValues[3].toInt()
-                val mirrors =
-                    groups.getOrPut(label) { linkedMapOf() }.getOrPut(part) { mutableListOf() }
-                mirrors.add(Mirror(target.toString()))
-            }
-            val releases =
-                groups.flatMap { (label, parts) ->
-                    val expected = expectedParts[label]
-                    val ambiguous =
-                        expected == null && Regex("""(?i)\bpart\s*\d+""").containsMatchIn(label)
-                    val order = parts.entries.sortedBy { it.key.toIntOrNull() ?: 0 }
-                    if (
-                        expected != null &&
-                            (order.size != expected ||
-                                order.withIndex().any { (index, entry) ->
-                                    entry.key.toIntOrNull() != index + 1
-                                })
-                    ) {
-                        order.map {
-                            Release(
-                                "$label · part ${it.key} (incomplete set)",
-                                listOf(Part(it.key, it.value.distinct())),
-                            )
-                        }
-                    } else
-                        listOf(
-                            Release(
-                                if (ambiguous) "$label (incomplete set)" else label,
-                                order.map { Part(it.key, it.value.distinct()) },
-                            )
-                        )
-                }
+            val releases = parseReleases(obj.getJSONArray("downloadLinks"))
             val assets = p.string("uploadBaseUrl").toHttpUrlOrNull() ?: url.toHttpUrl()
             val shots =
                 obj.optJSONArray("screenshots") ?: p.optJSONArray("screenshots") ?: JSONArray()
@@ -277,6 +275,65 @@ class AxeKinCatalog(private val http: OkHttpClient, val base: String = SITE_URL)
                 releases,
                 screenshots,
             )
+        }
+
+        private fun parseReleases(links: JSONArray): List<Release> {
+            val groups =
+                linkedMapOf<Pair<DownloadKind, String>, LinkedHashMap<String, MutableList<Mirror>>>()
+            val numbered =
+                Regex(
+                    """^(.*?)\s*[\[( -]*part\s+(\d+)\s*(?:of|/)\s*(\d+)[\])]?$""",
+                    RegexOption.IGNORE_CASE,
+                )
+            val expectedParts = mutableMapOf<Pair<DownloadKind, String>, Int>()
+            for (link in links.objects()) {
+                val type = link.string("type")
+                require(type.isNotBlank()) { "AxeKin returned an unrecognized download entry." }
+                val kind = DownloadKind.entries.firstOrNull { it.id == type } ?: continue
+                val target = link.string("url").toHttpUrlOrNull()?.takeIf { it.isHttps }
+                if (target == null) {
+                    check(kind != DownloadKind.BASE) { "AxeKin returned an unreadable base-game link." }
+                    continue
+                }
+                val name = link.string("name").ifBlank { kind.label }
+                val match = numbered.matchEntire(name)
+                val label = match?.groupValues?.get(1)?.trim()?.ifBlank { kind.label } ?: name
+                val key = kind to label
+                val part = match?.groupValues?.get(2) ?: ""
+                if (match != null) expectedParts[key] = match.groupValues[3].toInt()
+                val mirrors =
+                    groups.getOrPut(key) { linkedMapOf() }.getOrPut(part) { mutableListOf() }
+                mirrors.add(Mirror(target.toString()))
+            }
+            return groups.flatMap { (key, parts) ->
+                val (kind, label) = key
+                val expected = expectedParts[key]
+                val ambiguous =
+                    expected == null && Regex("""(?i)\bpart\s*\d+""").containsMatchIn(label)
+                val order = parts.entries.sortedBy { it.key.toIntOrNull() ?: 0 }
+                if (
+                    expected != null &&
+                        (order.size != expected ||
+                            order.withIndex().any { (index, entry) ->
+                                entry.key.toIntOrNull() != index + 1
+                            })
+                ) {
+                    order.map {
+                        Release(
+                            "$label · part ${it.key} (incomplete set)",
+                            listOf(Part(it.key, it.value.distinct())),
+                            kind = kind,
+                        )
+                    }
+                } else
+                    listOf(
+                        Release(
+                            if (ambiguous) "$label (incomplete set)" else label,
+                            order.map { Part(it.key, it.value.distinct()) },
+                            kind = kind,
+                        )
+                    )
+            }
         }
     }
 }

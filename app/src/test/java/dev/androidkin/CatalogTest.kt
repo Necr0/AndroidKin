@@ -87,13 +87,51 @@ class CatalogTest {
                 """{"game":{"title":"Demo","slug":"demo","platforms":[{"name":"PSP","slug":"psp"}],"downloadLinks":[
           {"type":"base","name":"USA","url":"https://vikingfile.com/f/a"},
           {"type":"update","name":"USA","url":"https://example.org/update"},
-          {"type":"dlc","url":"https://example.org/dlc"},
-          {"type":"base","name":"EU","url":"https://example.org/eu"}]}}"""
+          {"type":"dlc","name":"USA","url":"https://hostb.org/DLC"},
+          {"type":"base","name":"EU","url":"https://example.org/eu"},
+          {"type":"dlc","url":"https://hostb.org/PACK"},
+          {"type":"update","name":"Insecure","url":"http://example.org/insecure"},
+          {"type":"other","name":"USA","url":"https://example.org/other"}]}}"""
             )
         val releases = AxeKinCatalog.parseDetail(html, source).releases
-        assertEquals(listOf("USA", "EU"), releases.map { it.label })
+        assertEquals(5, releases.size)
+        val base = releases.filter { it.kind == DownloadKind.BASE }
+        val updates = releases.filter { it.kind == DownloadKind.UPDATE }
+        val dlc = releases.filter { it.kind == DownloadKind.DLC }
+        assertEquals(listOf("USA", "EU"), base.map { it.label })
+        assertEquals(listOf("USA"), updates.map { it.label })
+        assertEquals(listOf("USA", "DLC"), dlc.map { it.label })
         assertEquals(1, releases.first().parts.single().mirrors.size)
         assertTrue(releases.first().parts.single().mirrors.single().viking)
+        assertEquals(listOf("HostB"), dlc.first().sources)
+        val sameLabel = listOf(base.first(), updates.single(), dlc.first())
+        assertEquals(3, sameLabel.map { it.queueKey(source, "psp") }.toSet().size)
+        assertEquals(
+            "https://upload.axekin.com/games/test|psp|USA",
+            base.first().queueKey(source, "psp"),
+        )
+        assertEquals("Update · USA", updates.single().queueLabel)
+        assertEquals("DLC · USA", dlc.first().queueLabel)
+        for (release in sameLabel) {
+            val selected = release.copy(preferredSource = release.sources.single())
+            assertEquals(selected, Release.decode(selected.label, selected.encode()))
+        }
+        assertEquals(DownloadKind.BASE, Release.decode("USA", """[{"label":"","urls":[]}]""").kind)
+    }
+
+    @Test
+    fun hostBNamesLandingPagesAndKeepsDirectLinksAndLegacySelections() {
+        val page = Mirror("https://hostb.org/2DTP/")
+        assertEquals("HostB", page.sourceName)
+        assertEquals("https://hostb.org/2DTP/download", page.downloadUrl)
+        assertTrue(page.matchesSource("hostb.org"))
+        assertTrue(page.matchesSource("HostB"))
+        val direct = Mirror("https://www.hostb.org/2DTP/game%20update.zip")
+        assertEquals("HostB", direct.sourceName)
+        assertEquals(direct.url, direct.downloadUrl)
+        val unrelated = Mirror("https://hostb.org.example/2DTP")
+        assertEquals("hostb.org.example", unrelated.sourceName)
+        assertEquals(unrelated.url, unrelated.downloadUrl)
     }
 
     private fun withLinks(vararg links: String): GameDetails {

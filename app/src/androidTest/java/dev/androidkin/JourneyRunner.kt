@@ -78,6 +78,22 @@ class JourneyApp : KinApp() {
                         .body("".toResponseBody())
                         .build()
                 }
+                if (chain.request().url.host == "hostb.org") {
+                    val payload =
+                        when (chain.request().url.encodedPath) {
+                            "/UPDATE/download" -> "update"
+                            "/DLC/download" -> "dlc"
+                            else -> error("Unexpected HostB path: ${chain.request().url.encodedPath}")
+                        }
+                    return@addInterceptor Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("Content-Disposition", "attachment; filename*=UTF=8''$payload.nsp")
+                        .body(payload.toResponseBody("application/octet-stream".toMediaType()))
+                        .build()
+                }
                 if (
                     chain.request().url.host == "github.com" &&
                         chain
@@ -118,14 +134,24 @@ class JourneyApp : KinApp() {
             """{"title":"AndroidKin transfer sample","description":"An openly accessible test archive.","slug":"demo","fileSize":"1 KB","platforms":[$console],
             "screenshots":[{"url":"https://example.org/screen-1.png","sortOrder":0},{"url":"https://example.org/screen-2.png","sortOrder":1}],
             "downloadLinks":[{"url":"https://vikingfile.com/f/missing","type":"base"},{"url":"https://codeload.github.com/octocat/Hello-World/zip/refs/heads/master","type":"base"}]}"""
+        val switch = """{"name":"Nintendo Switch","slug":"switch"}"""
+        val addOns =
+            """{"title":"AndroidKin add-on sample","slug":"addons","platforms":[$switch],
+            "downloadLinks":[{"url":"https://vikingfile.com/f/missing","type":"base","name":"Sample"},
+            {"url":"https://vikingfile.com/f/missing-update","type":"update","name":"Sample"},
+            {"url":"https://hostb.org/UPDATE","type":"update","name":"Sample"},
+            {"url":"https://hostb.org/DLC","type":"dlc","name":"Sample"}]}"""
         val fixture =
             OkHttpClient.Builder()
                 .addInterceptor { chain ->
                     val req = chain.request()
                     val props =
-                        if (req.url.encodedPath == "/games")
-                            """{"platforms":[$console],"games":{"meta":{"currentPage":1,"lastPage":1},"data":[$game]}}"""
-                        else """{"game":$game}"""
+                        when (req.url.encodedPath) {
+                            "/games" ->
+                                """{"platforms":[$console,$switch],"games":{"meta":{"currentPage":1,"lastPage":1},"data":[$game,$addOns]}}"""
+                            "/games/addons" -> """{"game":$addOns}"""
+                            else -> """{"game":$game}"""
+                        }
                     val html =
                         """<script data-page="app" type="application/json">{"props":$props}</script>"""
                     Response.Builder()

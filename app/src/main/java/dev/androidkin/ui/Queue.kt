@@ -46,7 +46,7 @@ fun QueueScreen(rows: List<Job>, action: (Job, String) -> Unit, clearHistory: ()
         if (rows.isEmpty()) {
             EmptyPanel(
                 "Queue is empty",
-                "Games you download will appear here.",
+                "Your downloads will appear here.",
                 Modifier.padding(top = 10.dp),
             )
         } else {
@@ -131,7 +131,11 @@ private fun JobRow(job: Job, featured: Boolean, action: (Job, String) -> Unit) {
                             if (featured) MaterialTheme.typography.titleLarge
                             else MaterialTheme.typography.titleMedium,
                     )
-                    Meta(folderName(job.folder))
+                    Meta(
+                        listOf(job.release, folderName(job.folder))
+                            .filter(String::isNotBlank)
+                            .joinToString(" · ")
+                    )
                 }
                 key(job.stage) {
                     Text(status, color = mint, style = MaterialTheme.typography.labelLarge)
