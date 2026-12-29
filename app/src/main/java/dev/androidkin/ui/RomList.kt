@@ -17,7 +17,6 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.androidkin.queue.ConsoleFolder
 import dev.androidkin.storage.FolderUsage
@@ -71,27 +70,25 @@ internal fun RomList(
                     val name = path.substringAfterLast('/')
                     val size = rom.bytes?.let { Formatter.formatShortFileSize(context, it) } ?: "Size unavailable"
                     Surface(color = panel, shape = edge) {
-                        Row(
+                        Column(
                             Modifier.fillMaxWidth().padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                            Text(name, style = MaterialTheme.typography.titleMedium)
+                            if ('/' in path) Text(path.substringBeforeLast('/'), color = muted)
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(size, style = MaterialTheme.typography.labelLarge, color = muted)
+                                KinButton(
+                                    "Delete",
+                                    { pending = rom },
+                                    Modifier.semantics { contentDescription = "Delete $name" },
+                                    enabled = !deleting && rom.deleteFiles.isNotEmpty(),
                                 )
-                                if ('/' in path) Meta(path.substringBeforeLast('/'))
                             }
-                            Text(size, style = MaterialTheme.typography.labelLarge)
-                            KinButton(
-                                "Delete",
-                                { pending = rom },
-                                Modifier.semantics { contentDescription = "Delete $name" },
-                                enabled = !deleting && rom.deleteFiles.isNotEmpty(),
-                            )
                         }
                     }
                 }
@@ -116,7 +113,7 @@ private fun DeleteRomDialog(rom: RomEntry, dismiss: () -> Unit, confirm: () -> U
         val input = LocalInputModeManager.current
         Text("These files will be permanently deleted.")
         LazyColumn(
-            Modifier.fillMaxWidth().heightIn(max = 112.dp),
+            Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 112.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             items(rom.deleteFiles, key = { it.id }) { file ->

@@ -7,6 +7,8 @@ import android.content.IntentFilter
 import android.net.Uri
 import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -16,7 +18,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import dev.androidkin.queue.ConsoleFolder
@@ -156,34 +157,36 @@ private fun FoldersContent(
             }
             items(rows, key = { it.slug }) { folder ->
                 Surface(color = panel, shape = edge) {
-                    Row(
+                    Column(
                         Modifier.fillMaxWidth().padding(12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(folder.name, style = MaterialTheme.typography.titleMedium)
-                            Text(folderName(folder.uri), color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            val usage = folders[folder.uri]
-                            val label = when {
-                                folder.uri !in folders -> "Counting ROMs…"
-                                usage == null -> "Folder unavailable"
-                                else -> {
-                                    val count = when (usage.romCount) {
-                                        null -> "ROM count unavailable"
-                                        1 -> "1 ROM"
-                                        else -> "${usage.romCount} ROMs"
-                                    }
-                                    val size = usage.bytes?.let { Formatter.formatShortFileSize(context, it) }
-                                        ?: "Size unavailable"
-                                    "$count  ·  $size"
+                        Text(folder.name, style = MaterialTheme.typography.titleMedium)
+                        Text(folderName(folder.uri), color = muted, style = MaterialTheme.typography.bodyMedium)
+                        val usage = folders[folder.uri]
+                        val label = when {
+                            folder.uri !in folders -> "Counting ROMs…"
+                            usage == null -> "Folder unavailable"
+                            else -> {
+                                val count = when (usage.romCount) {
+                                    null -> "ROM count unavailable"
+                                    1 -> "1 ROM"
+                                    else -> "${usage.romCount} ROMs"
                                 }
+                                val size = usage.bytes?.let { Formatter.formatShortFileSize(context, it) }
+                                    ?: "Size unavailable"
+                                "$count  ·  $size"
                             }
-                            Text(label, color = muted, style = MaterialTheme.typography.labelMedium)
                         }
-                        KinButton("View ROMs", { viewRoms(folder) })
-                        KinButton(folder.policy, { policy(folder) })
-                        KinButton("Change folder", { pick(folder) })
+                        Text(label, color = muted, style = MaterialTheme.typography.labelMedium)
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            KinButton("View ROMs", { viewRoms(folder) }, primary = true)
+                            KinButton(folder.policy, { policy(folder) })
+                            KinButton("Change folder", { pick(folder) })
+                        }
                     }
                 }
             }

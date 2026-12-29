@@ -30,7 +30,7 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun ScreenshotGallery(images: List<String>) {
     var opened by rememberSaveable { mutableIntStateOf(-1) }
-    Text("Screenshots", style = MaterialTheme.typography.titleMedium)
+    Text("Screenshots", color = paper, style = MaterialTheme.typography.titleLarge)
     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         itemsIndexed(images, key = { _, image -> image }) { index, image ->
             Screenshot(
@@ -60,10 +60,10 @@ private fun ScreenshotViewer(images: List<String>, initial: Int, close: () -> Un
         val mode = LocalInputModeManager.current
         Column(
             Modifier.fillMaxSize()
-                .padding(16.dp)
+                .padding(20.dp)
                 .background(ink, edge)
                 .border(1.dp, line, edge)
-                .padding(10.dp),
+                .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             HorizontalPager(page, Modifier.weight(1f).fillMaxWidth()) { index ->

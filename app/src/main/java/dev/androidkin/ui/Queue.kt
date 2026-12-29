@@ -116,27 +116,23 @@ private fun JobRow(job: Job, featured: Boolean, action: (Job, String) -> Unit) {
         modifier = Modifier.fillMaxWidth(),
         shape = edge,
         color = panel,
-        border = BorderStroke(1.dp, if (featured) mint.copy(alpha = .55f) else line),
+        border = BorderStroke(1.dp, line),
     ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        job.title,
-                        style =
-                            if (featured) MaterialTheme.typography.titleLarge
-                            else MaterialTheme.typography.titleMedium,
-                    )
-                    Meta(
-                        listOf(job.release, folderName(job.folder))
-                            .filter(String::isNotBlank)
-                            .joinToString(" · ")
-                    )
-                }
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    job.title,
+                    style =
+                        if (featured) MaterialTheme.typography.titleLarge
+                        else MaterialTheme.typography.titleMedium,
+                )
+                Text(
+                    listOf(job.release, folderName(job.folder))
+                        .filter(String::isNotBlank)
+                        .joinToString(" · "),
+                    color = muted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 key(job.stage) {
                     Text(status, color = mint, style = MaterialTheme.typography.labelLarge)
                 }
@@ -144,7 +140,7 @@ private fun JobRow(job: Job, featured: Boolean, action: (Job, String) -> Unit) {
             if (actions.isNotEmpty()) {
                 Row(
                     Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     actions.forEachIndexed { index, label ->
                         key(label) {
@@ -191,12 +187,14 @@ private fun TransferProgress(job: Job) {
         val total =
             if (job.total > 0) " / " + Formatter.formatShortFileSize(context, job.total) else ""
         Meta(bytes + total)
-        if (job.stage == Stage.ACTIVE) {
-            measureTransferSpeed(job)?.let { speed ->
-                Meta(Formatter.formatShortFileSize(context, speed) + "/s")
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (job.stage == Stage.ACTIVE) {
+                measureTransferSpeed(job)?.let { speed ->
+                    Meta(Formatter.formatShortFileSize(context, speed) + "/s")
+                }
             }
+            if (progress != null) Meta("${(progress * 100).toInt()}%")
         }
-        if (progress != null) Meta("${(progress * 100).toInt()}%")
     }
 }
 

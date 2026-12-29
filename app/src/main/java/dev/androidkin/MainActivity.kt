@@ -124,6 +124,9 @@ class MainActivity : ComponentActivity() {
         var filter by rememberSaveable { mutableStateOf<String?>(null) }
         var pageNumber by rememberSaveable { mutableIntStateOf(1) }
         var selected by rememberSaveable { mutableStateOf<String?>(null) }
+        val browsing = tab == "Browse" && selected == null
+        var searchOpen by remember(browsing) { mutableStateOf(false) }
+        var navigationFocused by remember { mutableStateOf(false) }
         var returnToGame by rememberSaveable { mutableStateOf<String?>(null) }
         var page by remember { mutableStateOf<CatalogPage?>(null) }
         var consoles by remember { mutableStateOf(emptyList<Console>()) }
@@ -520,6 +523,7 @@ class MainActivity : ComponentActivity() {
         BackHandler(enabled = browser == null && (tab != "Browse" || selected != null)) {
             if (tab != "Browse") tab = "Browse" else selected = null
         }
+        BackHandler(enabled = shellActive && searchOpen) { searchOpen = false }
         Box(Modifier.fillMaxSize().background(ink).safeDrawingPadding()) {
             val b = browser
             if (b != null)
@@ -592,7 +596,11 @@ class MainActivity : ComponentActivity() {
                 }
             else
                 Column(Modifier.fillMaxSize()) {
-                    ConsoleNavigation(tab) { tab = it }
+                    ConsoleNavigation(
+                        active = tab,
+                        onSearch = if (browsing) ({ searchOpen = true }) else null,
+                        onFocusChange = { navigationFocused = it },
+                    ) { tab = it }
                     val arrival = remember(tab) { Animatable(.80f) }
                     LaunchedEffect(arrival) { arrival.animateTo(1f, tween(110)) }
                     Box(Modifier.fillMaxSize().graphicsLayer { alpha = arrival.value }) {
@@ -636,6 +644,9 @@ class MainActivity : ComponentActivity() {
                                             returnToGame = it.url
                                             selected = it.url
                                         },
+                                        searchOpen = searchOpen,
+                                        dismissSearch = { searchOpen = false },
+                                        navigationFocused = navigationFocused,
                                     )
                                 else if (info != null)
                                     info!!.let { details ->

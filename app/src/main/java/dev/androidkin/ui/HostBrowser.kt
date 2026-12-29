@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.webkit.*
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -38,12 +39,23 @@ fun HostBrowser(
         }
     }
     Column(Modifier.fillMaxSize()) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            Modifier.fillMaxWidth().background(panel).padding(8.dp),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             KinButton("Close browser", onClose)
             KinButton("Back", { web?.goBack() }, enabled = web?.canGoBack() == true)
-            Text(location.toHttpUrlOrNull()?.host.orEmpty(), Modifier.padding(12.dp), color = muted)
+            Text(
+                location.toHttpUrlOrNull()?.host.orEmpty(),
+                Modifier.weight(1f).padding(horizontal = 8.dp),
+                color = muted,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 2,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            )
         }
-        if (issue.isNotBlank()) Text(issue, Modifier.padding(8.dp))
+        if (issue.isNotBlank()) Text(issue, Modifier.fillMaxWidth().background(panel).padding(8.dp), color = MaterialTheme.colorScheme.error)
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->

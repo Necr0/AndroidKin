@@ -81,7 +81,7 @@ private fun AppInfo(installedVersion: String, openLink: (String) -> Unit, modifi
                 color = muted,
                 style = MaterialTheme.typography.bodyMedium,
             )
-            HorizontalDivider(Modifier.padding(top = 4.dp))
+            HorizontalDivider(Modifier.padding(top = 4.dp), color = line)
             Text("Developer", style = MaterialTheme.typography.labelLarge)
             KinButton("Necr0 on GitHub", { openLink(ReleaseCatalog.DEVELOPER_URL) })
             KinButton("Source code", { openLink(ReleaseCatalog.PROJECT_URL) })
@@ -101,7 +101,7 @@ private fun ReleaseInfo(
 ) {
     Surface(modifier, shape = edge, color = panel) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Updates", style = MaterialTheme.typography.titleLarge)
+            Text("Updates", style = MaterialTheme.typography.headlineSmall)
             KinButton(
                 if (state.checking) "Checking for updates…" else "Check for updates",
                 check,
@@ -126,7 +126,7 @@ private fun ReleaseInfo(
                 } else if (!newer && !state.failed) {
                     Text("No update available", color = mint)
                 }
-                HorizontalDivider(Modifier.padding(top = 4.dp))
+                HorizontalDivider(Modifier.padding(top = 4.dp), color = line)
                 Text("What's new", style = MaterialTheme.typography.titleMedium)
                 Text(
                     latest.notes.ifBlank { "This release has no notes." },
