@@ -595,7 +595,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             else
-                Column(Modifier.fillMaxSize()) {
+                StorefrontColumn(browsing) {
                     ConsoleNavigation(
                         active = tab,
                         onSearch = if (browsing) ({ searchOpen = true }) else null,

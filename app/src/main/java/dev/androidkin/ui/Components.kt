@@ -30,7 +30,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -42,10 +41,10 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import dev.androidkin.R
 
 internal val ink = Color(0xff101317)
 internal val panel = Color(0xff1b2026)
@@ -138,6 +137,22 @@ internal fun KinButton(
     }
 }
 
+/** Keep the catalog proportions of the 1280-wide design on landscape handhelds.
+ * Narrow windows use the compact layout and the system text scale always applies.
+ */
+@Composable
+internal fun StorefrontColumn(browsing: Boolean, content: @Composable ColumnScope.() -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val density = LocalDensity.current
+        val scale = if (browsing && maxWidth >= 960.dp && maxHeight >= 540.dp) {
+            maxWidth.value / 1280f
+        } else 1f
+        CompositionLocalProvider(LocalDensity provides Density(density.density * scale, density.fontScale)) {
+            Column(Modifier.fillMaxSize(), content = content)
+        }
+    }
+}
+
 @Composable
 internal fun ConsoleNavigation(
     active: String,
@@ -149,25 +164,26 @@ internal fun ConsoleNavigation(
         Modifier.fillMaxWidth().background(ink).onFocusChanged { onFocusChange(it.hasFocus) }.focusGroup()
     ) {
         val fontScale = LocalDensity.current.fontScale
-        val tall = maxHeight >= 540.dp && maxWidth >= 960.dp
-        val showName = maxWidth >= 850.dp * fontScale
+        val wide = maxWidth >= 960.dp && maxHeight >= 540.dp
+        val showName = maxWidth >= 780.dp * fontScale
         val showSearchLabel = maxWidth >= 760.dp * fontScale
-        val controller = LocalInputModeManager.current.inputMode == InputMode.Keyboard
+        val height = if (wide) (maxWidth * (81f / 1280)).coerceAtMost(81.dp) else 48.dp
+        val tabSpacing = if (wide) 16.dp else 8.dp
+        val tabSize = if (wide) 20.sp else 16.sp
         Row(
-            Modifier.fillMaxWidth()
-                .heightIn(min = if (tall) 80.dp else 48.dp)
-                .padding(horizontal = coverWallGutter(maxWidth.value).dp),
+            Modifier.fillMaxWidth().heightIn(min = height)
+                .padding(horizontal = wallMargin(maxWidth.value)),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Image(painterResource(R.drawable.ic_cartridge), null, Modifier.size(40.dp))
             if (showName) {
-                Spacer(Modifier.width(8.dp))
-                Row {
-                    Text("Android", color = paper, style = MaterialTheme.typography.titleMedium)
-                    Text("Kin", color = mint, style = MaterialTheme.typography.titleMedium)
-                }
+                val wordmark = TextStyle(
+                    fontSize = if (wide) 26.sp else 20.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = (-0.4).sp,
+                )
+                Text("Android", color = paper, style = wordmark)
+                Text("Kin", color = mint, style = wordmark)
             }
-            Spacer(Modifier.width(8.dp))
             BoxWithConstraints(Modifier.weight(1f)) {
                 val availableWidth = maxWidth
                 Row(
@@ -175,66 +191,77 @@ internal fun ConsoleNavigation(
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (controller) ShoulderLabel("L1")
+                    ShoulderLabel("L1", wide)
                     for (tab in destinations) {
                         val current = tab == active
                         Box(
                             Modifier.semantics { selected = current }
                                 .consoleControl { navigate(tab) }
-                                .heightIn(min = 48.dp)
-                                .padding(horizontal = 12.dp),
+                                .padding(horizontal = tabSpacing)
+                                .heightIn(min = height)
+                                .drawWithContent {
+                                    drawContent()
+                                    if (current) {
+                                        val stroke = 3.dp.toPx()
+                                        drawRect(mint, Offset(0f, size.height - stroke),
+                                            androidx.compose.ui.geometry.Size(size.width, stroke))
+                                    }
+                                },
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
                                 tab,
-                                color = if (current) mint else muted,
-                                style = MaterialTheme.typography.labelLarge,
+                                color = if (current) mint else navMuted,
+                                style = TextStyle(
+                                    fontSize = tabSize,
+                                    fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
+                                ),
                                 maxLines = 1,
                             )
-                            if (current)
-                                Spacer(
-                                    Modifier.align(Alignment.BottomCenter)
-                                        .offset(y = (-6).dp)
-                                        .size(width = 24.dp, height = 3.dp)
-                                        .background(mint)
-                                )
                         }
                     }
-                    if (controller) ShoulderLabel("R1")
+                    ShoulderLabel("R1", wide)
                 }
             }
             if (onSearch != null) {
-                Spacer(Modifier.width(8.dp))
-                Box(
+                Row(
                     Modifier.semantics { contentDescription = "Search" }
                         .consoleControl(onClick = onSearch)
-                        .background(ink)
-                        .heightIn(min = 48.dp)
-                        .widthIn(min = 48.dp)
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.Center,
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Canvas(Modifier.size(18.dp)) {
-                            val u = size.width / 18f
-                            drawCircle(paper, 5.5f * u, Offset(7f * u, 7f * u), style = Stroke(2f * u))
-                            drawLine(paper, Offset(11f * u, 11f * u), Offset(16f * u, 16f * u), 2f * u)
-                        }
-                        if (showSearchLabel) {
-                            Spacer(Modifier.width(6.dp))
-                            Text("Search", color = paper, style = MaterialTheme.typography.labelLarge)
-                        }
+                    Canvas(Modifier.size(23.dp)) {
+                        val u = size.width / 24f
+                        drawCircle(paper, 7f * u, Offset(10f * u, 10f * u), style = Stroke(2f * u))
+                        drawLine(paper, Offset(15f * u, 15f * u), Offset(22f * u, 22f * u), 2f * u)
+                    }
+                    if (showSearchLabel) {
+                        Spacer(Modifier.width(10.dp))
+                        Text("Search", color = paper, style = TextStyle(fontSize = 18.sp))
                     }
                 }
             }
         }
     }
-    HorizontalDivider(color = line)
+    HorizontalDivider(color = Color(0xff292e34))
 }
 
+internal val navMuted = Color(0xffaeb5c0)
+
+internal fun wallMargin(width: Float) =
+    if (width >= 960f) (width * (42f / 1280)).dp else coverWallGutter(width).dp
+
 @Composable
-private fun ShoulderLabel(text: String) {
-    Meta(text, Modifier.border(1.dp, line, edge).padding(horizontal = 4.dp, vertical = 2.dp))
+private fun ShoulderLabel(text: String, wide: Boolean) {
+    Text(
+        text,
+        modifier = Modifier.padding(horizontal = if (wide) 16.dp else 4.dp)
+            .border(1.dp, Color(0xff9ca4ad), RoundedCornerShape(6.dp))
+            .padding(horizontal = 7.dp, vertical = 3.dp),
+        color = paper,
+        style = TextStyle(fontSize = if (wide) 15.sp else 12.sp, fontWeight = FontWeight.SemiBold),
+    )
 }
 
 @Composable
